@@ -233,11 +233,12 @@ class TemplateEngine:
 
         nodes = []
 
+       
         for match in matches:
 
             raw_text = match.group(2)
 
-                        try:
+            try:
                 text = raw_text.decode(
                     "utf-8"
                 )
@@ -249,6 +250,15 @@ class TemplateEngine:
 
             # Decode existing XML entities before processing.
             text = html.unescape(text)
+
+            nodes.append(
+                {
+                    "text": text,
+                    "start": match.start(2),
+                    "end": match.end(2),
+                }
+            )
+
 
             nodes.append(
                 {
