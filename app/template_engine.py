@@ -216,6 +216,7 @@ class TemplateEngine:
     # SURGICAL TEXT REPLACEMENT
     # ==========================================================
 
+
     def _replace_in_xml(
         self,
         xml_bytes,
@@ -238,18 +239,20 @@ class TemplateEngine:
             raw_text = match.group(2)
 
             try:
-                text = raw_text.decode(
-                    "utf-8"
-                )
+                text = raw_text.decode("utf-8")
             except UnicodeDecodeError:
                 text = raw_text.decode(
                     "utf-8",
                     errors="replace"
                 )
 
+            # Decode existing XML entities for placeholder processing.
+            text = html.unescape(text)
+
             nodes.append(
                 {
                     "text": text,
+                    "original_text": text,
                     "start": match.start(2),
                     "end": match.end(2),
                 }
@@ -268,10 +271,9 @@ class TemplateEngine:
             )
 
         # ------------------------------------------------------
-        # Rebuild only the contents of w:t elements.
-        #
-        # Everything outside those text contents is copied
-        # directly from the original XML.
+        # Rebuild text elements.
+        # Unchanged text is copied directly from original XML.
+        # Only modified text is XML-escaped.
         # ------------------------------------------------------
 
         output = bytearray()
@@ -289,15 +291,23 @@ class TemplateEngine:
                 ]
             )
 
-            escaped_text = self._xml_escape(
-                node["text"]
-            )
+            if node["text"] == node["original_text"]:
 
-            output.extend(
-                escaped_text.encode(
-                    "utf-8"
+                # Preserve original XML text exactly.
+                output.extend(
+                    match.group(2)
                 )
-            )
+
+            else:
+
+                # Escape only text that was actually modified.
+                escaped_text = self._xml_escape(
+                    node["text"]
+                )
+
+                output.extend(
+                    escaped_text.encode("utf-8")
+                )
 
             previous_end = match.end(2)
 
@@ -308,6 +318,7 @@ class TemplateEngine:
         )
 
         return bytes(output)
+
 
     # ==========================================================
     # PLACEHOLDER REPLACEMENT ACROSS WORD RUNS
