@@ -237,7 +237,7 @@ class TemplateEngine:
 
             raw_text = match.group(2)
 
-            try:
+                        try:
                 text = raw_text.decode(
                     "utf-8"
                 )
@@ -246,6 +246,9 @@ class TemplateEngine:
                     "utf-8",
                     errors="replace"
                 )
+
+            # Decode existing XML entities before processing.
+            text = html.unescape(text)
 
             nodes.append(
                 {
