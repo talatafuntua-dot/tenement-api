@@ -11,6 +11,7 @@ from app.routers import bulk_generator
 from app.routers import master_journal
 from app.routers import google_drive
 from app.routers import storage_retriever
+from app.routers import document_management
 
 
 
@@ -40,6 +41,7 @@ app.include_router(bulk_generator.router)
 app.include_router(master_journal.router)
 app.include_router(google_drive.router)
 app.include_router(storage_retriever.router)
+app.include_router(document_management.router)
 
 @app.get("/")
 def home():
