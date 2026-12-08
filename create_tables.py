@@ -1,5 +1,7 @@
+
 from app.database import engine, Base
 from app import models
+from app import document_models
 
 print("Creating missing database tables...")
 
