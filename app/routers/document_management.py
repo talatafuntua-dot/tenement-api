@@ -1,7 +1,7 @@
-
 import os
 import io
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, time, timedelta
+from zoneinfo import ZoneInfo
 from typing import Optional
 
 from fastapi import (
@@ -239,8 +239,16 @@ def search_documents(
     category: Optional[str] = Query(None),
     lg_id: Optional[int] = Query(None),
     uploaded_by: Optional[str] = Query(None),
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
     db: Session = Depends(get_db)
 ):
+    if start_date and end_date and end_date < start_date:
+        raise HTTPException(
+            status_code=400,
+            detail="To Date cannot be earlier than From Date"
+        )
+
     query = db.query(DocumentRecord)
 
     if search:
@@ -266,9 +274,36 @@ def search_documents(
             DocumentRecord.uploaded_by == uploaded_by
         )
 
+    # Interpret selected calendar dates in Nigeria (Africa/Lagos),
+    # then convert the boundaries to UTC for the database query.
+    lagos_tz = ZoneInfo("Africa/Lagos")
+
+    if start_date:
+        start_datetime = datetime.combine(
+            start_date,
+            time.min,
+            tzinfo=lagos_tz
+        ).astimezone(timezone.utc)
+
+        query = query.filter(
+            DocumentRecord.uploaded_at >= start_datetime
+        )
+
+    if end_date:
+        end_datetime = datetime.combine(
+            end_date + timedelta(days=1),
+            time.min,
+            tzinfo=lagos_tz
+        ).astimezone(timezone.utc)
+
+        query = query.filter(
+            DocumentRecord.uploaded_at < end_datetime
+        )
+
+    # No 200-record limit: administrators can retrieve all matching records.
     documents = query.order_by(
         DocumentRecord.uploaded_at.desc()
-    ).limit(200).all()
+    ).all()
 
     return {
         "total": len(documents),
@@ -278,6 +313,7 @@ def search_documents(
                 "title": doc.title,
                 "category": doc.category,
                 "filename": doc.original_filename,
+                "original_filename": doc.original_filename,
                 "file_type": doc.file_type,
                 "file_size": doc.file_size,
                 "uploaded_by": doc.uploaded_by,
