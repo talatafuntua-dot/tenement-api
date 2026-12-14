@@ -12,7 +12,6 @@ from app.routers import master_journal
 from app.routers import google_drive
 from app.routers import storage_retriever
 from app.routers import document_management
-from app.revenue_platform.routers import authorities
 from app.revenue_platform.routers import authorities, revenue_heads
 
 
