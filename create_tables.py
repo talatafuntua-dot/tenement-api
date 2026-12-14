@@ -2,6 +2,7 @@
 from app.database import engine, Base
 from app import models
 from app import document_models
+from app.revenue_platform.models import RevenueAuthority
 
 print("Creating missing database tables...")
 
