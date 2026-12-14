@@ -1,0 +1,1 @@
+# Revenue Platform schemas package
