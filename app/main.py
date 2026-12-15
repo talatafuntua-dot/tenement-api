@@ -12,12 +12,12 @@ from app.routers import master_journal
 from app.routers import google_drive
 from app.routers import storage_retriever
 from app.routers import document_management
-from app.revenue_platform.routers import authorities, revenue_heads
 from app.revenue_platform.routers import (
     authorities,
     revenue_heads,
     revenue_rates,
 )
+from app.revenue_platform.routers import revenue_payer_registration
 
 
 
@@ -50,6 +50,8 @@ app.include_router(document_management.router)
 app.include_router(authorities.router)
 app.include_router(revenue_heads.router)
 app.include_router(revenue_rates.router)
+app.include_router(revenue_payer_registration.router)
+
 
 
 @app.get("/")
