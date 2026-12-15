@@ -24,3 +24,4 @@ pypdf
 google-api-python-client
 google-auth-oauthlib
 itsdangerous
+email-validator
