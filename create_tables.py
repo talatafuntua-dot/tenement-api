@@ -5,6 +5,7 @@ from app import document_models
 from app.revenue_platform.models import (
     RevenueAuthority,
     RevenueHead,
+    RevenueRate,
 )
 
 print("Creating missing database tables...")
