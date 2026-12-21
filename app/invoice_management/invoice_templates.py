@@ -1,9 +1,12 @@
+
+import io
 import os
-import shutil
-from pathlib import Path
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -16,10 +19,43 @@ router = APIRouter(
     tags=["Invoice Management - Templates"],
 )
 
-TEMPLATE_DIR = Path("invoice_storage/templates")
-TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
+SCOPES = ["https://www.googleapis.com/auth/drive"]
+DOCX_MIME_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
 
-ALLOWED_EXTENSION = ".docx"
+
+def get_invoice_drive_client():
+    refresh_token = os.getenv("GOOGLE_REFRESH_TOKEN")
+    client_id = os.getenv("GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET")
+    folder_id = os.getenv("INVOICE_GOOGLE_DRIVE_FOLDER_ID")
+
+    if not all([refresh_token, client_id, client_secret, folder_id]):
+        raise HTTPException(
+            status_code=500,
+            detail="Invoice Management Google Drive settings are incomplete.",
+        )
+
+    credentials = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=SCOPES,
+    )
+
+    credentials.refresh(GoogleAuthRequest())
+
+    drive = build(
+        "drive",
+        "v3",
+        credentials=credentials,
+        cache_discovery=False,
+    )
+
+    return drive, folder_id
 
 
 @router.post("/", response_model=InvoiceTemplateResponse)
@@ -29,9 +65,9 @@ async def upload_invoice_template(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    extension = Path(file.filename or "").suffix.lower()
+    filename = file.filename or ""
 
-    if extension != ALLOWED_EXTENSION:
+    if not filename.lower().endswith(".docx"):
         raise HTTPException(
             status_code=400,
             detail="Only Microsoft Word .docx templates are accepted.",
@@ -43,17 +79,43 @@ async def upload_invoice_template(
             detail="Revenue head and template name are required.",
         )
 
-    stored_filename = f"{uuid4().hex}.docx"
-    file_path = TEMPLATE_DIR / stored_filename
+    content = await file.read()
+
+    if not content or not content.startswith(b"PK"):
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is not a valid DOCX document.",
+        )
+
+    drive_file_id = None
 
     try:
-        with file_path.open("wb") as destination:
-            shutil.copyfileobj(file.file, destination)
+        drive, folder_id = get_invoice_drive_client()
+
+        media = MediaIoBaseUpload(
+            io.BytesIO(content),
+            mimetype=DOCX_MIME_TYPE,
+            resumable=True,
+        )
+
+        uploaded = drive.files().create(
+            body={
+                "name": filename,
+                "parents": [folder_id],
+                "description": (
+                    f"Invoice template for revenue head: {revenue_head.strip()}"
+                ),
+            },
+            media_body=media,
+            fields="id,name,mimeType",
+        ).execute()
+
+        drive_file_id = uploaded["id"]
 
         template = InvoiceTemplate(
             revenue_head=revenue_head.strip(),
             template_name=template_name.strip(),
-            file_path=str(file_path),
+            file_path=f"google-drive:{drive_file_id}",
             is_active=True,
         )
 
@@ -63,15 +125,23 @@ async def upload_invoice_template(
 
         return template
 
-    except Exception:
+    except HTTPException:
+        raise
+
+    except Exception as exc:
         db.rollback()
 
-        if file_path.exists():
-            file_path.unlink()
+        if drive_file_id:
+            try:
+                drive.files().delete(
+                    fileId=drive_file_id
+                ).execute()
+            except Exception:
+                pass
 
         raise HTTPException(
             status_code=500,
-            detail="Unable to save invoice template.",
+            detail=f"Unable to save invoice template: {str(exc)}",
         )
 
     finally:
@@ -90,7 +160,9 @@ def list_invoice_templates(
             InvoiceTemplate.revenue_head == revenue_head
         )
 
-    return query.order_by(InvoiceTemplate.created_at.desc()).all()
+    return query.order_by(
+        InvoiceTemplate.created_at.desc()
+    ).all()
 
 
 @router.patch("/{template_id}/deactivate")
