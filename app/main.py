@@ -19,6 +19,11 @@ from app.revenue_platform.routers import (
 )
 from app.revenue_platform.routers import revenue_payer_registration
 
+from app.invoice_management.invoice_templates import router as invoice_templates_router
+from app.invoice_management.invoice_excel import router as invoice_excel_router
+from app.invoice_management.invoice_batches import router as invoice_batches_router
+
+
 
 
 app = FastAPI(
@@ -51,6 +56,11 @@ app.include_router(authorities.router)
 app.include_router(revenue_heads.router)
 app.include_router(revenue_rates.router)
 app.include_router(revenue_payer_registration.router)
+
+app.include_router(invoice_templates_router)
+app.include_router(invoice_excel_router)
+app.include_router(invoice_batches_router)
+
 
 
 
