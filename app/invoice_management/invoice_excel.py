@@ -10,23 +10,31 @@ from openpyxl import load_workbook
 
 router = APIRouter(
     prefix="/invoice-management/excel",
-    tags=["Invoice Management - Excel Import"],
+    tags=["Invoice Management - Excel"],
 )
 
 
-COLUMN_ALIASES = {
+HEADER_ALIASES = {
+    "revenue_head": [
+        "revenue head",
+        "revenue_head",
+        "revenue type",
+        "revenue_type",
+        "income head",
+    ],
     "payer_name": [
         "payer name",
+        "payer_name",
         "name",
         "customer name",
-        "taxpayer name",
+        "debtor name",
     ],
     "payer_reference": [
         "payer reference",
+        "payer_reference",
+        "payer ref",
         "reference",
-        "payer id",
-        "customer id",
-        "account number",
+        "payer code",
     ],
     "description": [
         "description",
@@ -36,179 +44,189 @@ COLUMN_ALIASES = {
     ],
     "invoice_date": [
         "invoice date",
+        "invoice_date",
         "date",
     ],
     "due_date": [
         "due date",
+        "due_date",
         "payment due date",
     ],
     "current_amount": [
         "current amount",
-        "current charge",
+        "current_amount",
         "amount",
-        "invoice amount",
+        "assessment amount",
     ],
     "arrears_amount": [
-        "arrears",
         "arrears amount",
+        "arrears_amount",
+        "arrears",
         "outstanding amount",
-        "previous balance",
     ],
     "total_amount": [
         "total amount",
+        "total_amount",
         "grand total",
-        "total due",
+        "total",
     ],
 }
 
 
 def normalize_header(value):
-    if value is None:
-        return ""
-
-    return re.sub(
-        r"\s+",
-        " ",
-        str(value).strip().lower().replace("_", " ").replace("-", " "),
-    )
+    value = str(value or "").strip().lower()
+    value = re.sub(r"[^a-z0-9]+", " ", value)
+    return " ".join(value.split())
 
 
-def parse_amount(value, field_name, row_number):
+def parse_decimal(value, field_name, row_number):
     if value is None or str(value).strip() == "":
         return Decimal("0.00")
 
     try:
-        if isinstance(value, str):
-            value = value.replace(",", "").replace("₦", "").strip()
+        cleaned = str(value).replace(",", "").replace("₦", "").strip()
+        amount = Decimal(cleaned)
 
-        amount = Decimal(str(value))
-
-        if not amount.is_finite() or amount < 0:
-            raise ValueError
+        if amount < 0:
+            raise ValueError(
+                f"Row {row_number}: {field_name} cannot be negative."
+            )
 
         return amount.quantize(Decimal("0.01"))
 
     except (InvalidOperation, ValueError):
         raise ValueError(
-            f"Row {row_number}: Invalid {field_name}."
+            f"Row {row_number}: Invalid {field_name} value: {value}"
         )
 
 
-def parse_date(value, field_name, row_number):
+def parse_date(value, field_name, row_number, required=False):
     if value is None or str(value).strip() == "":
+        if required:
+            raise ValueError(
+                f"Row {row_number}: {field_name} is required."
+            )
         return None
 
     if isinstance(value, datetime):
-        return value.date().isoformat()
+        return value.date()
 
     if isinstance(value, date):
-        return value.isoformat()
+        return value
 
-    if isinstance(value, str):
-        for date_format in (
+    try:
+        return datetime.strptime(
+            str(value).strip()[:10],
             "%Y-%m-%d",
-            "%d/%m/%Y",
-            "%d-%m-%Y",
-            "%m/%d/%Y",
-        ):
-            try:
-                return datetime.strptime(
-                    value.strip(),
-                    date_format,
-                ).date().isoformat()
-            except ValueError:
-                continue
-
-    raise ValueError(
-        f"Row {row_number}: Invalid {field_name}."
-    )
-
-
-def build_column_map(headers):
-    normalized_headers = {
-        normalize_header(value): index
-        for index, value in enumerate(headers)
-        if value is not None
-    }
-
-    column_map = {}
-
-    for field_name, aliases in COLUMN_ALIASES.items():
-        for alias in aliases:
-            if alias in normalized_headers:
-                column_map[field_name] = normalized_headers[alias]
-                break
-
-    if "payer_name" not in column_map:
+        ).date()
+    except ValueError:
         raise ValueError(
-            "Excel must contain a Payer Name column."
+            f"Row {row_number}: {field_name} must use YYYY-MM-DD format."
         )
-
-    if "current_amount" not in column_map:
-        raise ValueError(
-            "Excel must contain a Current Amount or Amount column."
-        )
-
-    return column_map
-
-
-def get_cell(row, column_map, field_name):
-    index = column_map.get(field_name)
-
-    if index is None or index >= len(row):
-        return None
-
-    return row[index]
 
 
 def parse_invoice_rows(worksheet):
-    rows = list(worksheet.iter_rows(values_only=True))
+    """
+    Parse invoice rows from an Excel worksheet.
 
-    if not rows:
-        raise ValueError("The Excel worksheet is empty.")
+    Every invoice must identify its own revenue head.
+    The revenue head determines which active Word template
+    will be selected during batch generation.
+    """
 
-    column_map = build_column_map(rows[0])
+    headers = {}
+
+    for cell in worksheet[1]:
+        normalized = normalize_header(cell.value)
+
+        for field, aliases in HEADER_ALIASES.items():
+            if normalized in {
+                normalize_header(alias) for alias in aliases
+            }:
+                headers[field] = cell.column
+                break
+
+    required_fields = [
+        "revenue_head",
+        "payer_name",
+        "current_amount",
+    ]
+
+    missing = [
+        field for field in required_fields
+        if field not in headers
+    ]
+
+    if missing:
+        readable = ", ".join(
+            field.replace("_", " ").title()
+            for field in missing
+        )
+
+        return [], [
+            f"Missing required Excel column(s): {readable}."
+        ]
 
     invoices = []
     errors = []
 
-    for row_number, row in enumerate(rows[1:], start=2):
-        if not row or all(
-            value is None or str(value).strip() == ""
-            for value in row
+    for row_number in range(2, worksheet.max_row + 1):
+        values = {
+            field: worksheet.cell(
+                row=row_number,
+                column=column,
+            ).value
+            for field, column in headers.items()
+        }
+
+        # Ignore completely blank rows.
+        if not any(
+            value is not None and str(value).strip()
+            for value in values.values()
         ):
             continue
 
         try:
-            payer_name = get_cell(
-                row, column_map, "payer_name"
-            )
+            revenue_head = str(
+                values.get("revenue_head") or ""
+            ).strip()
 
-            if not payer_name or not str(payer_name).strip():
+            payer_name = str(
+                values.get("payer_name") or ""
+            ).strip()
+
+            if not revenue_head:
+                raise ValueError(
+                    f"Row {row_number}: Revenue Head is required."
+                )
+
+            if not payer_name:
                 raise ValueError(
                     f"Row {row_number}: Payer Name is required."
                 )
 
-            current_amount = parse_amount(
-                get_cell(row, column_map, "current_amount"),
+            current_amount = parse_decimal(
+                values.get("current_amount"),
                 "Current Amount",
                 row_number,
             )
 
-            arrears_amount = parse_amount(
-                get_cell(row, column_map, "arrears_amount"),
+            arrears_amount = parse_decimal(
+                values.get("arrears_amount"),
                 "Arrears Amount",
                 row_number,
             )
 
-            supplied_total = get_cell(
-                row, column_map, "total_amount"
-            )
+            supplied_total = values.get("total_amount")
 
-            if supplied_total is None or str(supplied_total).strip() == "":
-                total_amount = current_amount + arrears_amount
+            if supplied_total is None or str(
+                supplied_total
+            ).strip() == "":
+                total_amount = (
+                    current_amount + arrears_amount
+                ).quantize(Decimal("0.01"))
             else:
-                total_amount = parse_amount(
+                total_amount = parse_decimal(
                     supplied_total,
                     "Total Amount",
                     row_number,
@@ -216,66 +234,55 @@ def parse_invoice_rows(worksheet):
 
             invoice = {
                 "excel_row": row_number,
-                "payer_name": str(payer_name).strip(),
-                "payer_reference": get_cell(
-                    row, column_map, "payer_reference"
-                ),
-                "description": get_cell(
-                    row, column_map, "description"
-                ),
+                "revenue_head": revenue_head,
+                "payer_name": payer_name,
+                "payer_reference": str(
+                    values.get("payer_reference") or ""
+                ).strip() or None,
+                "description": str(
+                    values.get("description") or ""
+                ).strip() or None,
                 "invoice_date": parse_date(
-                    get_cell(row, column_map, "invoice_date"),
+                    values.get("invoice_date"),
                     "Invoice Date",
                     row_number,
-                ),
+                    required=False,
+                ) or date.today(),
                 "due_date": parse_date(
-                    get_cell(row, column_map, "due_date"),
+                    values.get("due_date"),
                     "Due Date",
                     row_number,
+                    required=False,
                 ),
-                "current_amount": float(current_amount),
-                "arrears_amount": float(arrears_amount),
-                "total_amount": float(total_amount),
+                "current_amount": current_amount,
+                "arrears_amount": arrears_amount,
+                "total_amount": total_amount,
             }
-
-            if invoice["payer_reference"] is not None:
-                invoice["payer_reference"] = str(
-                    invoice["payer_reference"]
-                ).strip()
-
-            if invoice["description"] is not None:
-                invoice["description"] = str(
-                    invoice["description"]
-                ).strip()
 
             invoices.append(invoice)
 
         except ValueError as exc:
             errors.append(str(exc))
 
-    if not invoices and not errors:
-        raise ValueError(
-            "No invoice records were found in the worksheet."
-        )
-
     return invoices, errors
 
 
 @router.post("/preview")
 async def preview_invoice_excel(
-    file: UploadFile = File(...),
+    excel_file: UploadFile = File(...),
 ):
-    filename = file.filename or ""
-
-    if not filename.lower().endswith(".xlsx"):
+    if not excel_file.filename or not excel_file.filename.lower().endswith(
+        ".xlsx"
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Please upload an Excel .xlsx file.",
+            detail="Upload an Excel workbook with the .xlsx extension.",
         )
 
-    content = await file.read()
+    contents = await excel_file.read()
+    await excel_file.close()
 
-    if not content:
+    if not contents:
         raise HTTPException(
             status_code=400,
             detail="The uploaded Excel file is empty.",
@@ -283,47 +290,36 @@ async def preview_invoice_excel(
 
     try:
         workbook = load_workbook(
-            BytesIO(content),
-            read_only=True,
+            filename=BytesIO(contents),
             data_only=True,
         )
 
-        worksheet = workbook.active
+        worksheet = workbook[workbook.sheetnames[0]]
 
         invoices, errors = parse_invoice_rows(worksheet)
 
-        workbook.close()
-
-        total_amount = sum(
-            Decimal(str(invoice["total_amount"]))
+        revenue_heads = sorted({
+            invoice["revenue_head"]
             for invoice in invoices
-        )
+        })
 
         return {
-            "filename": filename,
-            "worksheet": worksheet.title,
-            "total_rows_processed": len(invoices) + len(errors),
-            "valid_invoices": len(invoices),
-            "invalid_rows": len(errors),
-            "total_invoice_amount": float(total_amount),
-            "invoices": invoices,
+            "filename": excel_file.filename,
+            "total_valid_invoices": len(invoices),
+            "revenue_heads_detected": revenue_heads,
+            "revenue_head_count": len(revenue_heads),
+            "valid_invoices": invoices,
             "errors": errors,
             "ready_for_generation": (
                 len(invoices) > 0 and len(errors) == 0
             ),
         }
 
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        )
+    except HTTPException:
+        raise
 
     except Exception as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Unable to read Excel file: {str(exc)}",
+            detail=f"Could not read the Excel workbook: {str(exc)}",
         )
-
-    finally:
-        await file.close()
