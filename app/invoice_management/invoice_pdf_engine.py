@@ -217,6 +217,57 @@ def download_invoice_template(file_path):
 
     return destination
 
+def download_invoice_file(file_path):
+    """
+    Retrieve an individual invoice PDF from Google Drive
+    or from a local file.
+
+    Returns the file contents as bytes.
+    """
+
+    if not file_path:
+        raise ValueError("Invoice PDF file path is missing.")
+
+    file_path = str(file_path)
+
+    # Support local files if a record contains a local path.
+    drive_file_id = extract_drive_file_id(file_path)
+
+    if not drive_file_id:
+        local_path = Path(file_path)
+
+        if not local_path.is_file():
+            raise FileNotFoundError(
+                f"Invoice PDF not found: {file_path}"
+            )
+
+        return local_path.read_bytes()
+
+    # Retrieve the PDF using the existing Invoice Management
+    # Google Drive OAuth connection.
+    service, _ = get_invoice_drive_client()
+
+    request = service.files().get_media(
+        fileId=drive_file_id
+    )
+
+    buffer = io.BytesIO()
+    downloader = MediaIoBaseDownload(buffer, request)
+
+    done = False
+
+    while not done:
+        _, done = downloader.next_chunk()
+
+    contents = buffer.getvalue()
+
+    if not contents:
+        raise RuntimeError(
+            "The invoice PDF downloaded from Google Drive is empty."
+        )
+
+    return contents
+
 
 def upload_invoice_file(file_path, folder_id, mime_type):
     """Upload a generated invoice file into the dedicated Drive folder."""
