@@ -18,6 +18,7 @@ from fastapi import (
 from sqlalchemy.orm import Session, selectinload
 
 from app.database import get_db
+
 from app.invoice_management.models import (
     InvoiceBatch,
     InvoiceRecord,
@@ -59,51 +60,60 @@ def money(value):
     )
 
 
-def get_template_for_payer(db, revenue_heads):
+def get_selected_template(db, template_id):
     """
-    Select one active consolidated invoice template.
-
-    The consolidated template is common to all revenue heads.
-    Revenue-head-specific templates are not selected separately
-    because all heads appear on one payer invoice.
+    Retrieve the exact active consolidated template
+    selected by the user for this batch.
     """
 
-    templates = (
+    template = (
         db.query(InvoiceTemplate)
-        .filter(InvoiceTemplate.is_active.is_(True))
-        .order_by(InvoiceTemplate.id.desc())
-        .all()
+        .filter(
+            InvoiceTemplate.id == template_id,
+            InvoiceTemplate.is_active.is_(True),
+        )
+        .first()
     )
 
-    # Prefer a template explicitly named for consolidated invoices.
-    consolidated = [
-        template for template in templates
-        if "consolidated" in normalize(template.template_name)
-    ]
+    if not template:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "The selected invoice template does not exist "
+                "or is inactive."
+            ),
+        )
 
-    if consolidated:
-        return consolidated[0]
+    template_revenue_head = normalize(template.revenue_head)
+    template_name = normalize(template.template_name)
 
-    # Otherwise, use the latest active common template.
-    common = [
-        template for template in templates
-        if normalize(template.revenue_head) in (
+    is_consolidated = (
+        "consolidated" in template_name
+        or template_revenue_head in (
             "multiple",
             "all",
             "all revenue heads",
         )
-    ]
-
-    if common:
-        return common[0]
-
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            "No active consolidated invoice template is registered. "
-            "Upload and activate a consolidated Word template first."
-        ),
     )
+
+    if not is_consolidated:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The selected template is not registered as "
+                "a consolidated invoice template. "
+                "Select a template registered for Multiple "
+                "or All Revenue Heads."
+            ),
+        )
+
+    if not template.file_path:
+        raise HTTPException(
+            status_code=400,
+            detail="The selected template has no stored Word file.",
+        )
+
+    return template
 
 
 def build_invoice_payload(
@@ -127,7 +137,9 @@ def build_invoice_payload(
         "current_amount": money(payer["current_amount"]),
         "arrears_amount": money(payer["arrears_amount"]),
         "total_amount": money(payer["total_amount"]),
-        "organisation_name": organisation_name or "YOUR ORGANISATION NAME",
+        "organisation_name": (
+            organisation_name or "YOUR ORGANISATION NAME"
+        ),
         "lines": [
             {
                 "line_number": line["line_number"],
@@ -149,6 +161,7 @@ def build_invoice_payload(
 @router.post("/generate")
 async def generate_invoice_batch(
     batch_name: str = Form(...),
+    template_id: int = Form(...),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
@@ -159,6 +172,9 @@ async def generate_invoice_batch(
             status_code=400,
             detail="Upload an Excel workbook (.xlsx or .xls).",
         )
+
+    # Validate the selected template before processing.
+    template = get_selected_template(db, template_id)
 
     contents = await file.read()
 
@@ -182,7 +198,9 @@ async def generate_invoice_batch(
         raise HTTPException(
             status_code=400,
             detail={
-                "message": "Excel validation failed. No batch was created.",
+                "message": (
+                    "Excel validation failed. No batch was created."
+                ),
                 "errors": errors,
             },
         )
@@ -192,9 +210,6 @@ async def generate_invoice_batch(
             status_code=400,
             detail="No valid payer invoices were found in the workbook.",
         )
-
-    # Use one common consolidated template.
-    template = get_template_for_payer(db, [])
 
     # Determine the batch revenue-head label.
     all_revenue_heads = sorted({
@@ -234,11 +249,13 @@ async def generate_invoice_batch(
     invoice_results = []
     failed_invoices = []
 
+    # --------------------------------------------------
+    # GENERATE ONE INVOICE PER PAYER
+    # --------------------------------------------------
+
     for index, payer in enumerate(grouped_payers, start=1):
 
-        invoice_number = (
-            f"INV-{batch.id}-{index:04d}"
-        )
+        invoice_number = f"INV-{batch.id}-{index:04d}"
 
         payload = build_invoice_payload(
             payer,
@@ -314,12 +331,17 @@ async def generate_invoice_batch(
         raise HTTPException(
             status_code=500,
             detail={
-                "message": "No consolidated invoices could be generated.",
+                "message": (
+                    "No consolidated invoices could be generated."
+                ),
                 "failed_invoices": failed_invoices,
             },
         )
 
-    # Create the merged PDF and ZIP, then upload them to Drive.
+    # --------------------------------------------------
+    # MERGE PDF, CREATE ZIP AND FINALISE BATCH
+    # --------------------------------------------------
+
     try:
         final_files = finalize_invoice_batch(
             pdf_paths=generated_pdfs,
@@ -358,6 +380,8 @@ async def generate_invoice_batch(
         "message": "Consolidated invoice batch processing completed.",
         "batch_id": batch.id,
         "batch_name": batch.batch_name,
+        "selected_template_id": template.id,
+        "selected_template_name": template.template_name,
         "total_payers": batch.total_invoices,
         "successful_invoices": batch.successful_invoices,
         "failed_invoices": batch.failed_invoices,
