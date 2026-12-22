@@ -26,9 +26,7 @@ from app.invoice_management.models import (
     InvoiceTemplate,
 )
 
-from app.invoice_management.invoice_excel import (
-    parse_invoice_rows,
-)
+from app.invoice_management.invoice_excel import parse_invoice_rows
 
 from app.invoice_management.invoice_pdf_engine import (
     generate_invoice_pdf,
@@ -62,8 +60,10 @@ def money(value):
 
 def get_selected_template(db, template_id):
     """
-    Retrieve the exact active consolidated template
-    selected by the user for this batch.
+    Retrieve the exact template selected by the user.
+
+    Only active consolidated templates can be used for
+    invoices containing multiple revenue heads.
     """
 
     template = (
@@ -78,18 +78,15 @@ def get_selected_template(db, template_id):
     if not template:
         raise HTTPException(
             status_code=404,
-            detail=(
-                "The selected invoice template does not exist "
-                "or is inactive."
-            ),
+            detail="Selected invoice template was not found or is inactive.",
         )
 
-    template_revenue_head = normalize(template.revenue_head)
     template_name = normalize(template.template_name)
+    revenue_head = normalize(template.revenue_head)
 
     is_consolidated = (
         "consolidated" in template_name
-        or template_revenue_head in (
+        or revenue_head in (
             "multiple",
             "all",
             "all revenue heads",
@@ -100,17 +97,18 @@ def get_selected_template(db, template_id):
         raise HTTPException(
             status_code=400,
             detail=(
-                "The selected template is not registered as "
-                "a consolidated invoice template. "
-                "Select a template registered for Multiple "
-                "or All Revenue Heads."
+                "The selected template is not registered as a "
+                "consolidated invoice template. Select a template "
+                "for Multiple or All Revenue Heads."
             ),
         )
 
-    if not template.file_path:
+    template_path = Path(template.file_path)
+
+    if not template_path.is_file():
         raise HTTPException(
-            status_code=400,
-            detail="The selected template has no stored Word file.",
+            status_code=404,
+            detail="The selected Word template file could not be found.",
         )
 
     return template
@@ -122,10 +120,8 @@ def build_invoice_payload(
     organisation_name=None,
 ):
     """
-    Prepare one consolidated invoice payload for one payer.
+    Prepare one consolidated invoice for one payer.
     """
-
-    lines = payer["lines"]
 
     return {
         "invoice_number": invoice_number,
@@ -134,12 +130,15 @@ def build_invoice_payload(
         "revenue_head": payer.get("revenue_head", "Multiple"),
         "invoice_date": payer.get("invoice_date"),
         "due_date": payer.get("due_date"),
+
         "current_amount": money(payer["current_amount"]),
         "arrears_amount": money(payer["arrears_amount"]),
         "total_amount": money(payer["total_amount"]),
+
         "organisation_name": (
             organisation_name or "YOUR ORGANISATION NAME"
         ),
+
         "lines": [
             {
                 "line_number": line["line_number"],
@@ -149,7 +148,7 @@ def build_invoice_payload(
                 "arrears_amount": money(line["arrears_amount"]),
                 "total_amount": money(line["total_amount"]),
             }
-            for line in lines
+            for line in payer["lines"]
         ],
     }
 
@@ -165,6 +164,20 @@ async def generate_invoice_batch(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
+    batch_name = str(batch_name or "").strip()
+
+    if not batch_name:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a batch name before generation.",
+        )
+
+    if len(batch_name) > 255:
+        raise HTTPException(
+            status_code=400,
+            detail="Batch name must not exceed 255 characters.",
+        )
+
     filename = (file.filename or "").lower()
 
     if not filename.endswith((".xlsx", ".xls")):
@@ -173,10 +186,11 @@ async def generate_invoice_batch(
             detail="Upload an Excel workbook (.xlsx or .xls).",
         )
 
-    # Validate the selected template before processing.
+    # Retrieve the exact template selected in the interface.
     template = get_selected_template(db, template_id)
 
     contents = await file.read()
+    await file.close()
 
     if not contents:
         raise HTTPException(
@@ -198,9 +212,7 @@ async def generate_invoice_batch(
         raise HTTPException(
             status_code=400,
             detail={
-                "message": (
-                    "Excel validation failed. No batch was created."
-                ),
+                "message": "Excel validation failed. No batch was created.",
                 "errors": errors,
             },
         )
@@ -211,12 +223,18 @@ async def generate_invoice_batch(
             detail="No valid payer invoices were found in the workbook.",
         )
 
-    # Determine the batch revenue-head label.
+    # Determine all revenue heads in the workbook.
     all_revenue_heads = sorted({
         line["revenue_head"]
         for payer in grouped_payers
         for line in payer["lines"]
     })
+
+    if not all_revenue_heads:
+        raise HTTPException(
+            status_code=400,
+            detail="No revenue heads were found in the workbook.",
+        )
 
     batch_revenue_head = (
         all_revenue_heads[0]
@@ -224,6 +242,7 @@ async def generate_invoice_batch(
         else "Multiple"
     )
 
+    # Create the batch record.
     batch = InvoiceBatch(
         batch_name=batch_name,
         revenue_head=batch_revenue_head,
@@ -250,7 +269,7 @@ async def generate_invoice_batch(
     failed_invoices = []
 
     # --------------------------------------------------
-    # GENERATE ONE INVOICE PER PAYER
+    # GENERATE ONE CONSOLIDATED INVOICE PER PAYER
     # --------------------------------------------------
 
     for index, payer in enumerate(grouped_payers, start=1):
@@ -258,8 +277,8 @@ async def generate_invoice_batch(
         invoice_number = f"INV-{batch.id}-{index:04d}"
 
         payload = build_invoice_payload(
-            payer,
-            invoice_number,
+            payer=payer,
+            invoice_number=invoice_number,
         )
 
         invoice = InvoiceRecord(
@@ -276,6 +295,7 @@ async def generate_invoice_batch(
             status="Pending",
         )
 
+        # Save every revenue-head line under this payer.
         for line in payer["lines"]:
             invoice.lines.append(
                 InvoiceLine(
@@ -298,6 +318,13 @@ async def generate_invoice_batch(
                 output_directory=output_directory,
             )
 
+            pdf_path = Path(pdf_path)
+
+            if not pdf_path.is_file():
+                raise RuntimeError(
+                    "PDF engine did not produce the expected invoice file."
+                )
+
             generated_pdfs.append(pdf_path)
 
             invoice.pdf_path = str(pdf_path)
@@ -306,9 +333,10 @@ async def generate_invoice_batch(
             invoice_results.append({
                 "invoice_number": invoice_number,
                 "payer_name": payer["payer_name"],
-                "revenue_heads": payer["revenue_heads"],
-                "revenue_head_lines": payer["total_lines"],
+                "revenue_heads": payer.get("revenue_heads", []),
+                "revenue_head_lines": payer.get("total_lines", len(payer["lines"])),
                 "total_amount": str(payer["total_amount"]),
+                "pdf_path": str(pdf_path),
                 "status": "Generated",
             })
 
@@ -321,6 +349,10 @@ async def generate_invoice_batch(
                 "error": str(exc),
             })
 
+    # --------------------------------------------------
+    # UPDATE BATCH COUNTS
+    # --------------------------------------------------
+
     batch.successful_invoices = len(generated_pdfs)
     batch.failed_invoices = len(failed_invoices)
 
@@ -331,15 +363,13 @@ async def generate_invoice_batch(
         raise HTTPException(
             status_code=500,
             detail={
-                "message": (
-                    "No consolidated invoices could be generated."
-                ),
+                "message": "No consolidated invoices could be generated.",
                 "failed_invoices": failed_invoices,
             },
         )
 
     # --------------------------------------------------
-    # MERGE PDF, CREATE ZIP AND FINALISE BATCH
+    # MERGE PDF AND CREATE ZIP
     # --------------------------------------------------
 
     try:
@@ -349,8 +379,13 @@ async def generate_invoice_batch(
             output_directory=output_directory,
         )
 
-        batch.merged_pdf_path = final_files["merged_pdf_path"]
-        batch.zip_path = final_files["zip_path"]
+        batch.merged_pdf_path = str(
+            final_files["merged_pdf_path"]
+        )
+
+        batch.zip_path = str(
+            final_files["zip_path"]
+        )
 
     except Exception as exc:
         batch.status = "Partial"
@@ -369,10 +404,9 @@ async def generate_invoice_batch(
             },
         )
 
-    if failed_invoices:
-        batch.status = "Partial"
-    else:
-        batch.status = "Completed"
+    batch.status = (
+        "Partial" if failed_invoices else "Completed"
+    )
 
     db.commit()
 
@@ -380,16 +414,22 @@ async def generate_invoice_batch(
         "message": "Consolidated invoice batch processing completed.",
         "batch_id": batch.id,
         "batch_name": batch.batch_name,
+
         "selected_template_id": template.id,
         "selected_template_name": template.template_name,
+
         "total_payers": batch.total_invoices,
         "successful_invoices": batch.successful_invoices,
         "failed_invoices": batch.failed_invoices,
+
         "revenue_heads_detected": all_revenue_heads,
+
         "individual_invoices": invoice_results,
         "failures": failed_invoices,
+
         "merged_pdf": batch.merged_pdf_path,
         "zip_file": batch.zip_path,
+
         "status": batch.status,
     }
 
@@ -410,7 +450,7 @@ def list_invoice_batches(
 
 
 # --------------------------------------------------
-# GET ONE BATCH WITH ALL INVOICES
+# GET ONE BATCH WITH ITS INVOICES
 # --------------------------------------------------
 
 @router.get("/{batch_id}")
@@ -438,7 +478,7 @@ def get_invoice_batch(
 
 
 # --------------------------------------------------
-# LIST CONSOLIDATED INVOICES IN A BATCH
+# LIST INVOICES IN A BATCH
 # --------------------------------------------------
 
 @router.get("/{batch_id}/invoices")
