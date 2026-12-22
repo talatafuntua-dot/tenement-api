@@ -299,25 +299,19 @@ def populate_row(row, replacements):
 
 
 def expand_revenue_head_rows(document, lines):
-    """
-    Find the Word table row containing {{REVENUE_HEAD}}.
-
-    Duplicate that row for every revenue-head line belonging to the
-    payer. The original placeholder row is removed afterwards.
-    """
+    """Expand the consolidated invoice detail row and fill every field."""
 
     source_table = None
     source_row = None
 
+    # Find the repeatable row by its required revenue-head placeholder.
     for table in document.tables:
         for row in table.rows:
             row_text = " ".join(cell.text for cell in row.cells)
-
             if "{{REVENUE_HEAD}}" in row_text:
                 source_table = table
                 source_row = row
                 break
-
         if source_row is not None:
             break
 
@@ -330,29 +324,37 @@ def expand_revenue_head_rows(document, lines):
     source_xml = source_row._tr
     parent = source_xml.getparent()
 
-    for line in lines:
+    if not lines:
+        raise ValueError("Cannot expand an invoice without revenue-head lines.")
+
+    # Insert one populated copy for each revenue-head line.
+    for line_number, line in enumerate(lines, start=1):
         new_xml = copy.deepcopy(source_xml)
         source_xml.addprevious(new_xml)
 
         from docx.table import _Row
         new_row = _Row(new_xml, source_table)
 
+        current_amount = Decimal(
+            str(get_value(line, "current_amount", 0) or 0)
+        )
+        arrears_amount = Decimal(
+            str(get_value(line, "arrears_amount", 0) or 0)
+        )
+        line_total = current_amount + arrears_amount
+
         replacements = {
-            "{{REVENUE_HEAD}}": get_value(line, "revenue_head"),
-            "{{DESCRIPTION}}": get_value(line, "description"),
-            "{{CURRENT_AMOUNT}}": format_amount(
-                get_value(line, "current_amount", 0)
-            ),
-            "{{ARREARS_AMOUNT}}": format_amount(
-                get_value(line, "arrears_amount", 0)
-            ),
-            "{{LINE_TOTAL}}": format_amount(
-                get_value(line, "total_amount", 0)
-            ),
+            "{{LINE_NUMBER}}": str(line_number),
+            "{{REVENUE_HEAD}}": get_value(line, "revenue_head", ""),
+            "{{DESCRIPTION}}": get_value(line, "description", ""),
+            "{{CURRENT_AMOUNT}}": format_amount(current_amount),
+            "{{ARREARS_AMOUNT}}": format_amount(arrears_amount),
+            "{{LINE_TOTAL}}": format_amount(line_total),
         }
 
         populate_row(new_row, replacements)
 
+    # Remove the untouched placeholder row so it cannot appear in the PDF.
     parent.remove(source_xml)
 
 
