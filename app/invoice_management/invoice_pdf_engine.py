@@ -1,63 +1,119 @@
 
+"""
+Invoice PDF Engine
+
+Generates one consolidated invoice per payer, with multiple revenue-head
+line items. Converts Word templates to PDF, merges individual PDFs,
+creates a ZIP archive, and stores invoice files in the dedicated
+Invoice Management Google Drive folder.
+"""
+
 import os
 import re
+import copy
 import shutil
-import subprocess
 import zipfile
+import subprocess
 
 from pathlib import Path
 from decimal import Decimal
 from datetime import date, datetime
-from uuid import uuid4
 
 from docx import Document
-from docx.oxml import OxmlElement
 from docx.text.paragraph import Paragraph
-from docx.table import Table
+from docx.oxml.ns import qn
 
-from pypdf import PdfMerger
+from pypdf import PdfReader, PdfWriter
 
-from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from googleapiclient.http import MediaFileUpload
 
 
-# --------------------------------------------------
+# ---------------------------------------------------------------------
 # CONFIGURATION
-# --------------------------------------------------
+# ---------------------------------------------------------------------
 
-OUTPUT_DIR = Path("invoice_output")
+BASE_DIR = Path("/tmp/invoice_management")
+TEMPLATE_DIR = BASE_DIR / "templates"
+OUTPUT_DIR = BASE_DIR / "output"
+BATCH_DIR = BASE_DIR / "batches"
 
-DRIVE_SCOPES = [
-    "https://www.googleapis.com/auth/drive"
-]
+for directory in (TEMPLATE_DIR, OUTPUT_DIR, BATCH_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
 
-TEMPLATE_PREFIX = "google-drive:"
+DRIVE_SCOPE = ["https://www.googleapis.com/auth/drive"]
 
 
-# --------------------------------------------------
-# GOOGLE DRIVE CONNECTION
-# --------------------------------------------------
+# ---------------------------------------------------------------------
+# GENERAL HELPERS
+# ---------------------------------------------------------------------
+
+def get_value(obj, field, default=""):
+    """Read a value from either a dictionary or an object."""
+    if isinstance(obj, dict):
+        return obj.get(field, default)
+
+    return getattr(obj, field, default)
+
+
+def format_amount(value):
+    """Format monetary values to two decimal places."""
+    if value is None or value == "":
+        value = 0
+
+    return f"{Decimal(str(value)):,.2f}"
+
+
+def format_date(value):
+    """Format dates consistently for invoices."""
+    if not value:
+        return ""
+
+    if isinstance(value, datetime):
+        return value.strftime("%d %B %Y")
+
+    if isinstance(value, date):
+        return value.strftime("%d %B %Y")
+
+    return str(value)
+
+
+def safe_filename(value):
+    """Remove characters that are unsuitable for filenames."""
+    value = str(value or "invoice")
+    value = re.sub(r'[<>:"/\\|?*]', "_", value)
+    value = re.sub(r"\s+", "_", value.strip())
+
+    return value[:120]
+
+
+# ---------------------------------------------------------------------
+# GOOGLE DRIVE
+# ---------------------------------------------------------------------
 
 def get_invoice_drive_client():
+    """
+    Connect to Google Drive using the existing OAuth credentials.
+
+    Invoice files are stored only in INVOICE_GOOGLE_DRIVE_FOLDER_ID.
+    This does not use the Tenement Rate archive folder.
+    """
 
     refresh_token = os.getenv("GOOGLE_REFRESH_TOKEN")
     client_id = os.getenv("GOOGLE_CLIENT_ID")
     client_secret = os.getenv("GOOGLE_CLIENT_SECRET")
+
     folder_id = os.getenv("INVOICE_GOOGLE_DRIVE_FOLDER_ID")
 
-    if not all([
-        refresh_token,
-        client_id,
-        client_secret,
-        folder_id,
-    ]):
+    if not all([refresh_token, client_id, client_secret]):
         raise RuntimeError(
-            "Invoice Google Drive is not configured. "
-            "Check GOOGLE_REFRESH_TOKEN, GOOGLE_CLIENT_ID, "
-            "GOOGLE_CLIENT_SECRET and "
-            "INVOICE_GOOGLE_DRIVE_FOLDER_ID."
+            "Google Drive OAuth environment variables are missing."
+        )
+
+    if not folder_id:
+        raise RuntimeError(
+            "INVOICE_GOOGLE_DRIVE_FOLDER_ID is not configured."
         )
 
     credentials = Credentials(
@@ -66,430 +122,356 @@ def get_invoice_drive_client():
         token_uri="https://oauth2.googleapis.com/token",
         client_id=client_id,
         client_secret=client_secret,
-        scopes=DRIVE_SCOPES,
+        scopes=DRIVE_SCOPE,
     )
 
-    credentials.refresh(Request())
-
-    drive = build(
+    service = build(
         "drive",
         "v3",
         credentials=credentials,
         cache_discovery=False,
     )
 
-    return drive, folder_id
+    return service, folder_id
 
-
-# --------------------------------------------------
-# TEMPLATE DOWNLOAD
-# --------------------------------------------------
 
 def extract_drive_file_id(file_path):
+    """Extract the Google Drive ID from google-drive:<file_id>."""
+    if not file_path:
+        raise ValueError("Invoice template file path is missing.")
 
-    value = str(file_path or "").strip()
+    file_path = str(file_path)
 
-    if value.startswith(TEMPLATE_PREFIX):
-        value = value[len(TEMPLATE_PREFIX):]
-
-    if not value:
-        raise ValueError("Invoice template file ID is missing.")
-
-    return value
-
-
-def download_invoice_template(file_path, destination):
-
-    drive, _ = get_invoice_drive_client()
-
-    file_id = extract_drive_file_id(file_path)
-
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-
-    request = drive.files().get_media(fileId=file_id)
-
-    with open(destination, "wb") as output:
-
-        downloader = MediaIoBaseDownload(
-            output,
-            request,
-        )
-
-        done = False
-
-        while not done:
-            _, done = downloader.next_chunk()
-
-    if not destination.is_file() or destination.stat().st_size == 0:
-        raise RuntimeError("The Word invoice template could not be downloaded.")
-
-    return destination
-
-
-# --------------------------------------------------
-# VALUE FORMATTING
-# --------------------------------------------------
-
-def format_date(value):
-
-    if value is None or value == "":
-        return ""
-
-    if isinstance(value, datetime):
-        return value.strftime("%d/%m/%Y")
-
-    if isinstance(value, date):
-        return value.strftime("%d/%m/%Y")
-
-    return str(value)
-
-
-def format_money(value):
-
-    amount = Decimal(str(value or 0))
-
-    return f"{amount:,.2f}"
-
-
-def replace_placeholders(text, values):
-
-    result = text
-
-    for key, value in values.items():
-
-        placeholder = "{{" + key + "}}"
-
-        result = result.replace(
-            placeholder,
-            str(value if value is not None else ""),
-        )
-
-    return result
-
-
-# --------------------------------------------------
-# WORD PARAGRAPH REPLACEMENT
-# --------------------------------------------------
-
-def replace_paragraph_text(paragraph, values):
-
-    original = paragraph.text
-
-    if not original:
-        return
-
-    updated = replace_placeholders(
-        original,
-        values,
-    )
-
-    if updated == original:
-        return
-
-    # Preserve the first run's formatting.
-    if paragraph.runs:
-
-        paragraph.runs[0].text = updated
-
-        for run in paragraph.runs[1:]:
-            run.text = ""
-
-    else:
-        paragraph.add_run(updated)
-
-
-def replace_table_text(table, values):
-
-    for row in table.rows:
-
-        for cell in row.cells:
-
-            for paragraph in cell.paragraphs:
-                replace_paragraph_text(
-                    paragraph,
-                    values,
-                )
-
-            for nested_table in cell.tables:
-                replace_table_text(
-                    nested_table,
-                    values,
-                )
-
-
-def replace_document_text(document, values):
-
-    for paragraph in document.paragraphs:
-        replace_paragraph_text(
-            paragraph,
-            values,
-        )
-
-    for table in document.tables:
-        replace_table_text(
-            table,
-            values,
-        )
-
-    for section in document.sections:
-
-        for paragraph in section.header.paragraphs:
-            replace_paragraph_text(
-                paragraph,
-                values,
-            )
-
-        for table in section.header.tables:
-            replace_table_text(
-                table,
-                values,
-            )
-
-        for paragraph in section.footer.paragraphs:
-            replace_paragraph_text(
-                paragraph,
-                values,
-            )
-
-        for table in section.footer.tables:
-            replace_table_text(
-                table,
-                values,
-            )
-
-
-# --------------------------------------------------
-# REPEATABLE REVENUE-HEAD ROW
-# --------------------------------------------------
-
-def row_contains_placeholder(row, placeholder):
-
-    for cell in row.cells:
-
-        if placeholder in cell.text:
-            return True
-
-    return False
-
-
-def find_repeatable_row(table):
-
-    for row in table.rows:
-
-        if row_contains_placeholder(
-            row,
-            "{{REVENUE_HEAD}}",
-        ):
-            return row
+    if file_path.startswith("google-drive:"):
+        return file_path.split(":", 1)[1]
 
     return None
 
 
-def clone_table_row(table, source_row):
+def download_invoice_template(file_path):
+    """Download a Word template from Google Drive or use a local file."""
 
-    new_row = OxmlElement("w:tr")
+    drive_file_id = extract_drive_file_id(file_path)
 
-    for child in source_row._tr:
-        new_row.append(child.clone())
+    if not drive_file_id:
+        local_path = Path(file_path)
 
-    source_row._tr.addnext(new_row)
-
-    return new_row
-
-
-def populate_row(row_element, values):
-
-    row = None
-
-    # Row cells are populated using Word's XML-backed cell objects.
-    for cell_element in row_element.findall(
-        ".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}tc"
-    ):
-
-        for paragraph_element in cell_element.findall(
-            ".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"
-        ):
-
-            paragraph = Paragraph(
-                paragraph_element,
-                None,
+        if not local_path.exists():
+            raise FileNotFoundError(
+                f"Invoice template not found: {file_path}"
             )
 
-            replace_paragraph_text(
-                paragraph,
-                values,
-            )
+        return local_path
+
+    service, _ = get_invoice_drive_client()
+
+    destination = TEMPLATE_DIR / f"{safe_filename(drive_file_id)}.docx"
+
+    request = service.files().get_media(fileId=drive_file_id)
+
+    from googleapiclient.http import MediaIoBaseDownload
+    import io
+
+    buffer = io.BytesIO()
+    downloader = MediaIoBaseDownload(buffer, request)
+
+    done = False
+
+    while not done:
+        _, done = downloader.next_chunk()
+
+    destination.write_bytes(buffer.getvalue())
+
+    return destination
+
+
+def upload_invoice_file(file_path, folder_id, mime_type):
+    """Upload a generated invoice file into the dedicated Drive folder."""
+
+    service, configured_folder_id = get_invoice_drive_client()
+
+    if folder_id != configured_folder_id:
+        raise ValueError(
+            "Invoice upload folder does not match the configured "
+            "Invoice Management folder."
+        )
+
+    file_path = Path(file_path)
+
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"File to upload does not exist: {file_path}"
+        )
+
+    metadata = {
+        "name": file_path.name,
+        "parents": [folder_id],
+    }
+
+    media = MediaFileUpload(
+        str(file_path),
+        mimetype=mime_type,
+        resumable=True,
+    )
+
+    uploaded = service.files().create(
+        body=metadata,
+        media_body=media,
+        fields="id,name,webViewLink",
+    ).execute()
+
+    return uploaded
+
+
+# ---------------------------------------------------------------------
+# WORD PLACEHOLDER REPLACEMENT
+# ---------------------------------------------------------------------
+
+def replace_paragraph_text(paragraph, replacements):
+    """
+    Replace placeholders even when Word has split a placeholder
+    across multiple text runs.
+    """
+
+    original_text = paragraph.text
+
+    if not original_text:
+        return
+
+    updated_text = original_text
+
+    for placeholder, value in replacements.items():
+        updated_text = updated_text.replace(
+            placeholder,
+            str(value if value is not None else ""),
+        )
+
+    if updated_text != original_text:
+        paragraph.text = updated_text
+
+
+def replace_in_table(table, replacements):
+    for row in table.rows:
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                replace_paragraph_text(paragraph, replacements)
+
+            for nested_table in cell.tables:
+                replace_in_table(nested_table, replacements)
+
+
+def replace_document_placeholders(document, replacements):
+    """Replace placeholders throughout the document."""
+
+    for paragraph in document.paragraphs:
+        replace_paragraph_text(paragraph, replacements)
+
+    for table in document.tables:
+        replace_in_table(table, replacements)
+
+    for section in document.sections:
+        for paragraph in section.header.paragraphs:
+            replace_paragraph_text(paragraph, replacements)
+
+        for table in section.header.tables:
+            replace_in_table(table, replacements)
+
+        for paragraph in section.footer.paragraphs:
+            replace_paragraph_text(paragraph, replacements)
+
+        for table in section.footer.tables:
+            replace_in_table(table, replacements)
+
+
+# ---------------------------------------------------------------------
+# REPEATABLE REVENUE-HEAD TABLE
+# ---------------------------------------------------------------------
+
+def populate_row(row, replacements):
+    """Replace placeholders inside every cell of a table row."""
+
+    for cell in row.cells:
+        for paragraph in cell.paragraphs:
+            replace_paragraph_text(paragraph, replacements)
+
+        for nested_table in cell.tables:
+            replace_in_table(nested_table, replacements)
 
 
 def expand_revenue_head_rows(document, lines):
+    """
+    Find the Word table row containing {{REVENUE_HEAD}}.
 
-    target_table = None
-    target_row = None
+    Duplicate that row for every revenue-head line belonging to the
+    payer. The original placeholder row is removed afterwards.
+    """
+
+    source_table = None
+    source_row = None
 
     for table in document.tables:
+        for row in table.rows:
+            row_text = " ".join(cell.text for cell in row.cells)
 
-        row = find_repeatable_row(table)
+            if "{{REVENUE_HEAD}}" in row_text:
+                source_table = table
+                source_row = row
+                break
 
-        if row is not None:
-            target_table = table
-            target_row = row
+        if source_row is not None:
             break
 
-    if target_table is None or target_row is None:
+    if source_row is None:
         raise ValueError(
-            "The Word template must contain a table row "
+            "The consolidated Word template must contain a table row "
             "with the {{REVENUE_HEAD}} placeholder."
         )
 
-    source_row = target_row._tr
-
-    # Remove the original template row before creating
-    # the actual revenue-head rows.
-    source_row.getparent().remove(source_row)
+    source_xml = source_row._tr
+    parent = source_xml.getparent()
 
     for line in lines:
+        new_xml = copy.deepcopy(source_xml)
+        source_xml.addprevious(new_xml)
 
-        values = {
-            "REVENUE_HEAD": line.get("revenue_head", ""),
-            "DESCRIPTION": line.get("description", ""),
-            "CURRENT_AMOUNT": format_money(
-                line.get("current_amount", 0)
+        from docx.table import _Row
+        new_row = _Row(new_xml, source_table)
+
+        replacements = {
+            "{{REVENUE_HEAD}}": get_value(line, "revenue_head"),
+            "{{DESCRIPTION}}": get_value(line, "description"),
+            "{{CURRENT_AMOUNT}}": format_amount(
+                get_value(line, "current_amount", 0)
             ),
-            "ARREARS_AMOUNT": format_money(
-                line.get("arrears_amount", 0)
+            "{{ARREARS_AMOUNT}}": format_amount(
+                get_value(line, "arrears_amount", 0)
             ),
-            "LINE_TOTAL": format_money(
-                line.get("total_amount", 0)
+            "{{LINE_TOTAL}}": format_amount(
+                get_value(line, "total_amount", 0)
             ),
         }
 
-        new_row = clone_table_row(
-            target_table,
-            source_row,
-        )
+        populate_row(new_row, replacements)
 
-        populate_row(
-            new_row,
-            values,
-        )
+    parent.remove(source_xml)
 
 
-# --------------------------------------------------
-# INVOICE DATA PREPARATION
-# --------------------------------------------------
+# ---------------------------------------------------------------------
+# INVOICE DATA
+# ---------------------------------------------------------------------
 
 def prepare_invoice_values(invoice):
+    """Prepare consolidated invoice-level placeholders."""
+
+    lines = get_value(invoice, "lines", []) or []
+
+    current_total = sum(
+        (
+            Decimal(str(get_value(line, "current_amount", 0) or 0))
+            for line in lines
+        ),
+        Decimal("0.00"),
+    )
+
+    arrears_total = sum(
+        (
+            Decimal(str(get_value(line, "arrears_amount", 0) or 0))
+            for line in lines
+        ),
+        Decimal("0.00"),
+    )
+
+    grand_total = current_total + arrears_total
+
+    invoice_number = get_value(invoice, "invoice_number")
+
+    if not invoice_number:
+        invoice_number = f"INV-{get_value(invoice, 'id', 'NEW')}"
 
     return {
-        "ORGANISATION_NAME": invoice.get(
-            "organisation_name", "YOUR ORGANISATION NAME"
+        "{{ORGANISATION_NAME}}": get_value(
+            invoice, "organisation_name"
         ),
-        "ORGANISATION_ADDRESS": invoice.get(
-            "organisation_address", ""
+        "{{ORGANISATION_ADDRESS}}": get_value(
+            invoice, "organisation_address"
         ),
-        "PHONE": invoice.get("phone", ""),
-        "EMAIL": invoice.get("email", ""),
+        "{{PHONE}}": get_value(invoice, "phone"),
+        "{{EMAIL}}": get_value(invoice, "email"),
 
-        "PAYER_NAME": invoice.get("payer_name", ""),
-        "PAYER_REFERENCE": invoice.get("payer_reference", ""),
-        "PAYER_ADDRESS": invoice.get("payer_address", ""),
+        "{{PAYER_NAME}}": get_value(invoice, "payer_name"),
+        "{{PAYER_REFERENCE}}": get_value(invoice, "payer_reference"),
+        "{{PAYER_ADDRESS}}": get_value(invoice, "payer_address"),
 
-        "INVOICE_NUMBER": invoice.get("invoice_number", ""),
-        "INVOICE_DATE": format_date(
-            invoice.get("invoice_date")
+        "{{INVOICE_NUMBER}}": invoice_number,
+        "{{INVOICE_DATE}}": format_date(
+            get_value(invoice, "invoice_date")
         ),
-        "DUE_DATE": format_date(
-            invoice.get("due_date")
-        ),
-
-        "TOTAL_CURRENT_AMOUNT": format_money(
-            invoice.get("current_amount", 0)
-        ),
-        "TOTAL_ARREARS_AMOUNT": format_money(
-            invoice.get("arrears_amount", 0)
-        ),
-        "GRAND_TOTAL": format_money(
-            invoice.get("total_amount", 0)
+        "{{DUE_DATE}}": format_date(
+            get_value(invoice, "due_date")
         ),
 
-        "CURRENCY": invoice.get("currency", "₦"),
-        "NOTES": invoice.get("notes", ""),
-        "PAYMENT_DETAILS": invoice.get(
-            "payment_details", ""
+        "{{TOTAL_CURRENT_AMOUNT}}": format_amount(current_total),
+        "{{TOTAL_ARREARS_AMOUNT}}": format_amount(arrears_total),
+        "{{GRAND_TOTAL}}": format_amount(grand_total),
+
+        "{{CURRENCY}}": get_value(invoice, "currency", "NGN"),
+        "{{NOTES}}": get_value(invoice, "notes"),
+        "{{PAYMENT_DETAILS}}": get_value(
+            invoice, "payment_details"
         ),
     }
 
 
-# --------------------------------------------------
+# ---------------------------------------------------------------------
 # WORD DOCUMENT GENERATION
-# --------------------------------------------------
+# ---------------------------------------------------------------------
 
-def generate_invoice_docx(
-    invoice,
-    template_file_path,
-    output_path,
-):
+def generate_invoice_docx(invoice, template_file_path, output_path):
+    """Generate one consolidated Word invoice for one payer."""
 
-    lines = invoice.get("lines", [])
+    template_path = download_invoice_template(template_file_path)
+
+    document = Document(str(template_path))
+
+    lines = get_value(invoice, "lines", []) or []
 
     if not lines:
         raise ValueError(
             "Cannot generate an invoice without revenue-head lines."
         )
 
+    # First expand the repeatable revenue-head row.
+    expand_revenue_head_rows(document, lines)
+
+    # Then replace invoice-level placeholders.
+    replacements = prepare_invoice_values(invoice)
+
+    replace_document_placeholders(document, replacements)
+
     output_path = Path(output_path)
-    output_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    template_path = output_path.parent / (
-        f"template_{uuid4().hex}.docx"
-    )
-
-    download_invoice_template(
-        template_file_path,
-        template_path,
-    )
-
-    document = Document(str(template_path))
-
-    expand_revenue_head_rows(
-        document,
-        lines,
-    )
-
-    values = prepare_invoice_values(invoice)
-
-    replace_document_text(
-        document,
-        values,
-    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     document.save(str(output_path))
-
-    if not output_path.is_file():
-        raise RuntimeError(
-            "The consolidated Word invoice was not created."
-        )
 
     return output_path
 
 
-# --------------------------------------------------
+# ---------------------------------------------------------------------
 # WORD TO PDF CONVERSION
-# --------------------------------------------------
+# ---------------------------------------------------------------------
 
-def convert_word_to_pdf(docx_path, output_directory):
+def convert_word_to_pdf(docx_path, output_directory=None):
+    """Convert a generated Word invoice into PDF using LibreOffice."""
 
     docx_path = Path(docx_path)
-    output_directory = Path(output_directory)
 
-    output_directory.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    if not docx_path.exists():
+        raise FileNotFoundError(
+            f"Word invoice does not exist: {docx_path}"
+        )
+
+    output_directory = Path(output_directory or docx_path.parent)
+    output_directory.mkdir(parents=True, exist_ok=True)
 
     command = [
         "libreoffice",
@@ -508,135 +490,103 @@ def convert_word_to_pdf(docx_path, output_directory):
         timeout=180,
     )
 
-    pdf_path = output_directory / (
-        docx_path.stem + ".pdf"
-    )
+    pdf_path = output_directory / f"{docx_path.stem}.pdf"
 
-    if result.returncode != 0 or not pdf_path.is_file():
-
+    if result.returncode != 0 or not pdf_path.exists():
         raise RuntimeError(
-            "Word-to-PDF conversion failed: "
-            + (result.stderr or result.stdout)
+            "LibreOffice PDF conversion failed. "
+            f"Output: {result.stdout} "
+            f"Error: {result.stderr}"
         )
 
     return pdf_path
 
 
-# --------------------------------------------------
-# ONE CONSOLIDATED PDF PER PAYER
-# --------------------------------------------------
-
 def generate_invoice_pdf(
-    invoice_data,
+    invoice,
     template_file_path,
     output_directory=None,
 ):
+    """Generate a single payer's consolidated invoice PDF."""
 
-    output_directory = Path(
-        output_directory or OUTPUT_DIR
+    output_directory = Path(output_directory or OUTPUT_DIR)
+    output_directory.mkdir(parents=True, exist_ok=True)
+
+    invoice_number = get_value(invoice, "invoice_number")
+
+    if not invoice_number:
+        invoice_number = f"INV-{get_value(invoice, 'id', 'NEW')}"
+
+    payer_name = get_value(invoice, "payer_name", "payer")
+
+    filename = (
+        f"{safe_filename(invoice_number)}_"
+        f"{safe_filename(payer_name)}"
     )
 
-    invoice_number = str(
-        invoice_data.get("invoice_number", "invoice")
-    )
-
-    safe_number = re.sub(
-        r"[^A-Za-z0-9_-]",
-        "_",
-        invoice_number,
-    )
-
-    payer_directory = (
-        output_directory / safe_number
-    )
-
-    payer_directory.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    docx_path = payer_directory / (
-        safe_number + ".docx"
-    )
+    docx_path = output_directory / f"{filename}.docx"
 
     generate_invoice_docx(
-        invoice_data,
-        template_file_path,
-        docx_path,
+        invoice=invoice,
+        template_file_path=template_file_path,
+        output_path=docx_path,
     )
 
     pdf_path = convert_word_to_pdf(
         docx_path,
-        payer_directory,
+        output_directory,
     )
 
     return pdf_path
 
 
-# --------------------------------------------------
-# MERGE ALL PAYER PDFS
-# --------------------------------------------------
+# ---------------------------------------------------------------------
+# MERGED PDF
+# ---------------------------------------------------------------------
 
-def merge_invoice_pdfs(
-    pdf_paths,
-    output_path,
-):
+def merge_invoice_pdfs(pdf_paths, output_path):
+    """Merge all individual payer invoices into one PDF."""
 
-    pdf_paths = [
-        Path(path)
-        for path in pdf_paths
-        if path
-    ]
+    writer = PdfWriter()
 
-    if not pdf_paths:
-        raise ValueError(
-            "There are no invoice PDFs to merge."
-        )
+    valid_files = 0
 
-    merger = PdfMerger()
+    for pdf_path in pdf_paths:
+        pdf_path = Path(pdf_path)
 
-    try:
+        if not pdf_path.exists():
+            raise FileNotFoundError(
+                f"Cannot merge missing invoice PDF: {pdf_path}"
+            )
 
-        for pdf_path in pdf_paths:
+        reader = PdfReader(str(pdf_path))
 
-            if not pdf_path.is_file():
-                raise FileNotFoundError(
-                    f"Invoice PDF not found: {pdf_path}"
-                )
+        for page in reader.pages:
+            writer.add_page(page)
 
-            merger.append(str(pdf_path))
+        valid_files += 1
 
-        output_path = Path(output_path)
+    if valid_files == 0:
+        raise ValueError("There are no invoice PDFs to merge.")
 
-        output_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        with open(output_path, "wb") as output:
-            merger.write(output)
-
-    finally:
-        merger.close()
+    with open(output_path, "wb") as output_file:
+        writer.write(output_file)
 
     return output_path
 
 
-# --------------------------------------------------
-# CREATE ZIP OF INDIVIDUAL PAYER PDFS
-# --------------------------------------------------
+# ---------------------------------------------------------------------
+# ZIP ARCHIVE
+# ---------------------------------------------------------------------
 
-def create_invoice_zip(
-    pdf_paths,
-    output_path,
-):
+def create_invoice_zip(pdf_paths, output_path):
+    """Create a ZIP archive containing individual payer invoices."""
 
     output_path = Path(output_path)
-
-    output_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with zipfile.ZipFile(
         output_path,
@@ -645,11 +595,12 @@ def create_invoice_zip(
     ) as archive:
 
         for pdf_path in pdf_paths:
-
             pdf_path = Path(pdf_path)
 
-            if not pdf_path.is_file():
-                continue
+            if not pdf_path.exists():
+                raise FileNotFoundError(
+                    f"Cannot archive missing invoice PDF: {pdf_path}"
+                )
 
             archive.write(
                 pdf_path,
@@ -659,131 +610,102 @@ def create_invoice_zip(
     return output_path
 
 
-# --------------------------------------------------
-# GOOGLE DRIVE OUTPUT UPLOAD
-# --------------------------------------------------
-
-def upload_invoice_file(file_path, folder_id):
-
-    file_path = Path(file_path)
-
-    if not file_path.is_file():
-        raise FileNotFoundError(
-            f"File not found for upload: {file_path}"
-        )
-
-    drive, _ = get_invoice_drive_client()
-
-    extension = file_path.suffix.lower()
-
-    mime_types = {
-        ".pdf": "application/pdf",
-        ".zip": "application/zip",
-        ".docx": (
-            "application/vnd.openxmlformats-officedocument."
-            "wordprocessingml.document"
-        ),
-    }
-
-    media = MediaFileUpload(
-        str(file_path),
-        mimetype=mime_types.get(
-            extension,
-            "application/octet-stream",
-        ),
-        resumable=True,
-    )
-
-    result = drive.files().create(
-        body={
-            "name": file_path.name,
-            "parents": [folder_id],
-        },
-        media_body=media,
-        fields="id,name,webViewLink",
-    ).execute()
-
-    return {
-        "file_id": result.get("id"),
-        "file_name": result.get("name"),
-        "web_view_link": result.get("webViewLink"),
-    }
-
-
-# --------------------------------------------------
-# COMPLETE BATCH FILE OUTPUTS
-# --------------------------------------------------
+# ---------------------------------------------------------------------
+# FINALISE AND UPLOAD INVOICE BATCH
+# ---------------------------------------------------------------------
 
 def finalize_invoice_batch(
-    pdf_paths,
     batch_name,
+    pdf_paths,
     output_directory=None,
 ):
+    """
+    Finalise a batch by creating:
+      1. Individual payer PDFs.
+      2. One merged PDF.
+      3. One ZIP archive.
+      4. Google Drive copies of all generated files.
 
-    output_directory = Path(
-        output_directory or OUTPUT_DIR
-    )
+    Returns the uploaded Drive file IDs, including the individual
+    invoice file IDs in the same order as pdf_paths.
+    """
 
-    output_directory.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    pdf_paths = [Path(path) for path in pdf_paths]
 
-    safe_batch_name = re.sub(
-        r"[^A-Za-z0-9_-]",
-        "_",
-        batch_name,
-    )
+    if not pdf_paths:
+        raise ValueError("No individual invoice PDFs were supplied.")
 
-    merged_path = output_directory / (
-        safe_batch_name + "_MERGED.pdf"
-    )
+    output_directory = Path(output_directory or BATCH_DIR)
+    output_directory.mkdir(parents=True, exist_ok=True)
 
-    zip_path = output_directory / (
-        safe_batch_name + "_INDIVIDUAL_INVOICES.zip"
-    )
+    batch_filename = safe_filename(batch_name)
 
+    merged_path = output_directory / f"{batch_filename}_MERGED.pdf"
+    zip_path = output_directory / f"{batch_filename}_INDIVIDUAL_INVOICES.zip"
+
+    # Create merged PDF.
     merge_invoice_pdfs(
-        pdf_paths,
-        merged_path,
+        pdf_paths=pdf_paths,
+        output_path=merged_path,
     )
 
+    # Create ZIP of individual PDFs.
     create_invoice_zip(
-        pdf_paths,
-        zip_path,
+        pdf_paths=pdf_paths,
+        output_path=zip_path,
     )
 
+    # Get the dedicated Invoice Management Drive folder.
     _, folder_id = get_invoice_drive_client()
 
-    individual_uploads = []
+    # Upload individual PDFs.
+    individual_pdfs = []
 
     for pdf_path in pdf_paths:
-
-        individual_uploads.append(
-            upload_invoice_file(
-                pdf_path,
-                folder_id,
-            )
+        uploaded = upload_invoice_file(
+            file_path=pdf_path,
+            folder_id=folder_id,
+            mime_type="application/pdf",
         )
 
+        individual_pdfs.append({
+            "file_name": pdf_path.name,
+            "file_id": uploaded["id"],
+            "web_view_link": uploaded.get("webViewLink"),
+        })
+
+    # Upload merged PDF.
     merged_upload = upload_invoice_file(
-        merged_path,
-        folder_id,
+        file_path=merged_path,
+        folder_id=folder_id,
+        mime_type="application/pdf",
     )
 
+    # Upload ZIP archive.
     zip_upload = upload_invoice_file(
-        zip_path,
-        folder_id,
+        file_path=zip_path,
+        folder_id=folder_id,
+        mime_type="application/zip",
     )
 
     return {
-        "individual_pdfs": individual_uploads,
-        "merged_pdf": merged_upload,
-        "zip_file": zip_upload,
-        "merged_pdf_path": (
-            "google-drive:" + merged_upload["file_id"]
-        ),
-        "zip_path": (
-            "google-drive:" + zip_upload["file_id"]
-        ),
+        "batch_name": batch_name,
+        "total_invoices": len(individual_pdfs),
+
+        "individual_pdfs": individual_pdfs,
+
+        "merged_pdf": {
+            "file_id": merged_upload["id"],
+            "file_name": merged_path.name,
+            "web_view_link": merged_upload.get("webViewLink"),
+        },
+
+        "zip_file": {
+            "file_id": zip_upload["id"],
+            "file_name": zip_path.name,
+            "web_view_link": zip_upload.get("webViewLink"),
+        },
+
+        "storage_folder_id": folder_id,
+        "status": "Completed",
     }
