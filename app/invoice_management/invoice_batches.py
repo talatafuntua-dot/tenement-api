@@ -1,27 +1,23 @@
 
 """
-Invoice Management - Batch Generation
+Invoice Management - Batch Processing, Invoice Search and PDF Retrieval
 
-Creates one consolidated invoice per payer, supporting multiple
-revenue heads per payer.
-
-Workflow:
-1. Validate the selected consolidated Word template.
-2. Read and validate the uploaded Excel workbook.
-3. Group Excel rows by payer.
-4. Generate one PDF per payer.
-5. Save invoice records and revenue-head lines.
-6. Merge individual PDFs and create a ZIP archive.
-7. Store generated files in the dedicated Invoice Management
-   Google Drive folder.
+Supports:
+- Excel batch generation
+- One consolidated invoice per payer
+- Multiple revenue-head lines per invoice
+- Individual PDFs, merged PDF and ZIP archive
+- Google Drive storage
+- Ordinary-user invoice search
+- Individual invoice PDF retrieval
+- Admin batch-wide search and filters
 """
 
 import re
 import uuid
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from datetime import date, datetime
 from pathlib import Path
-from io import BytesIO
 
 import pandas as pd
 
@@ -31,10 +27,11 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     UploadFile,
 )
-
-from sqlalchemy.orm import Session, selectinload
+from fastapi.responses import Response
+from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 
@@ -45,11 +42,15 @@ from app.invoice_management.models import (
     InvoiceLine,
 )
 
-from app.invoice_management.invoice_excel import parse_invoice_rows
+from app.invoice_management.invoice_excel import (
+    parse_invoice_rows,
+)
 
 from app.invoice_management.invoice_pdf_engine import (
     generate_invoice_pdf,
     finalize_invoice_batch,
+    download_invoice_file,
+    safe_filename,
     download_invoice_template,
 )
 
@@ -59,53 +60,56 @@ router = APIRouter(
     tags=["Invoice Management - Batches"],
 )
 
-OUTPUT_DIR = Path("/tmp/invoice_management/output")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-
-# --------------------------------------------------
-# HELPERS
-# --------------------------------------------------
+# ---------------------------------------------------------------------
+# GENERAL HELPERS
+# ---------------------------------------------------------------------
 
 def normalize(value):
-    return " ".join(
-        str(value or "").strip().casefold().split()
+    """Normalize text for comparisons."""
+
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value or "").strip()
     )
 
 
 def money(value):
-    try:
-        if value is None or str(value).strip() == "":
-            return Decimal("0.00")
+    """Convert monetary values safely to Decimal."""
 
-        if pd.isna(value):
-            return Decimal("0.00")
+    if value is None or value == "":
+        return Decimal("0.00")
 
-        cleaned = (
-            str(value)
-            .replace(",", "")
-            .replace("₦", "")
-            .strip()
-        )
+    return Decimal(str(value)).quantize(
+        Decimal("0.01")
+    )
 
-        amount = Decimal(cleaned)
 
-        if not amount.is_finite():
-            raise ValueError("Amount must be a finite number.")
+def make_invoice_number(batch_id, sequence):
+    """Generate a unique invoice number."""
 
-        return amount.quantize(Decimal("0.01"))
+    timestamp = datetime.utcnow().strftime("%Y%m%d")
 
-    except (InvalidOperation, ValueError, TypeError):
-        raise ValueError(f"Invalid monetary value: {value}")
+    suffix = uuid.uuid4().hex[:6].upper()
+
+    return (
+        f"INV-{timestamp}-{batch_id}-"
+        f"{sequence:04d}-{suffix}"
+    )
+
+
+def invoice_filename(invoice):
+    """Reconstruct the individual PDF filename."""
+
+    return (
+        f"{safe_filename(invoice.invoice_number)}_"
+        f"{safe_filename(invoice.payer_name)}.pdf"
+    )
 
 
 def get_selected_template(db, template_id):
-    """
-    Retrieve the exact active consolidated template selected
-    by the user.
-
-    Supports local Word templates and Google Drive paths.
-    """
+    """Retrieve and verify the selected active Word template."""
 
     template = (
         db.query(InvoiceTemplate)
@@ -119,138 +123,125 @@ def get_selected_template(db, template_id):
     if not template:
         raise HTTPException(
             status_code=404,
-            detail="Selected invoice template was not found or is inactive.",
+            detail="The selected active invoice template was not found.",
         )
 
-    template_name = normalize(template.template_name)
-    revenue_head = normalize(template.revenue_head)
+    template_name = normalize(template.template_name).lower()
+    revenue_head = normalize(template.revenue_head).lower()
 
     is_consolidated = (
         "consolidated" in template_name
-        or revenue_head in (
-            "multiple",
-            "all",
-            "all revenue heads",
-        )
+        or revenue_head in ("multiple", "all")
     )
 
     if not is_consolidated:
         raise HTTPException(
             status_code=400,
             detail=(
-                "Select an active consolidated invoice template "
-                "for multiple revenue heads."
+                "Select the consolidated revenue invoice template "
+                "for multi-revenue-head batch generation."
             ),
         )
 
     try:
-        downloaded_path = download_invoice_template(
-            template.file_path
-        )
-
-        if not Path(downloaded_path).is_file():
-            raise FileNotFoundError(
-                "The downloaded Word template does not exist."
-            )
-
+        download_invoice_template(template.file_path)
     except Exception as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Unable to access the selected Word template: {exc}",
+            detail=f"Unable to retrieve the selected Word template: {str(exc)}",
         )
 
     return template
 
 
-def build_invoice_payload(payer, invoice_number):
-    """
-    Build one consolidated invoice payload for one payer.
+def build_invoice_payload(
+    payer,
+    invoice_number,
+    invoice_date,
+    due_date=None,
+):
+    """Build the invoice data passed to the PDF engine."""
 
-    Excel-supplied amounts and dates are retained.
-    """
+    lines = []
 
-    lines = payer.get("lines", [])
-
-    if not lines:
-        raise ValueError(
-            f"No revenue-head lines found for payer {payer.get('payer_name')}."
+    for line_number, source_line in enumerate(
+        payer.get("lines", []),
+        start=1,
+    ):
+        current_amount = money(
+            source_line.get("current_amount", 0)
         )
 
+        arrears_amount = money(
+            source_line.get("arrears_amount", 0)
+        )
+
+        lines.append({
+            "line_number": line_number,
+            "revenue_head": source_line.get("revenue_head", ""),
+            "description": source_line.get("description", ""),
+            "current_amount": current_amount,
+            "arrears_amount": arrears_amount,
+            "total_amount": current_amount + arrears_amount,
+        })
+
     current_total = sum(
-        (
-            money(line.get("current_amount"))
-            for line in lines
-        ),
+        (line["current_amount"] for line in lines),
         Decimal("0.00"),
     )
 
     arrears_total = sum(
-        (
-            money(line.get("arrears_amount"))
-            for line in lines
-        ),
+        (line["arrears_amount"] for line in lines),
         Decimal("0.00"),
     )
 
-    total_amount = current_total + arrears_total
-
-    revenue_heads = list(dict.fromkeys(
-        line["revenue_head"] for line in lines
-    ))
-
-    description = "; ".join(
-        str(line.get("description"))
-        for line in lines
-        if line.get("description")
-    )
-
-    invoice_date = payer.get("invoice_date") or date.today()
-
     return {
         "invoice_number": invoice_number,
+        "payer_name": payer.get("payer_name", ""),
+        "payer_reference": payer.get("payer_reference", ""),
         "invoice_date": invoice_date,
-        "due_date": payer.get("due_date"),
-        "payer_name": payer["payer_name"],
-        "payer_reference": payer.get("payer_reference"),
-        "payer_address": payer.get("payer_address", ""),
-        "revenue_head": (
-            revenue_heads[0]
-            if len(revenue_heads) == 1
-            else "Multiple"
-        ),
-        "description": description,
+        "due_date": due_date,
+        "lines": lines,
         "current_amount": current_total,
         "arrears_amount": arrears_total,
-        "total_amount": total_amount,
+        "total_amount": current_total + arrears_total,
         "currency": "NGN",
-        "lines": [
-            {
-                "line_number": index,
-                "revenue_head": line["revenue_head"],
-                "description": line.get("description"),
-                "current_amount": money(line["current_amount"]),
-                "arrears_amount": money(line["arrears_amount"]),
-                "total_amount": money(line["total_amount"]),
-            }
-            for index, line in enumerate(lines, start=1)
-        ],
     }
 
 
-def make_invoice_number(batch_id, index):
-    """Create a unique invoice number."""
+def invoice_search_result(invoice):
+    """Return safe invoice search information without exposing Drive IDs."""
 
-    unique_part = uuid.uuid4().hex[:6].upper()
+    batch = invoice.batch
 
-    return (
-        f"INV-{datetime.utcnow():%Y%m%d}-"
-        f"{batch_id}-{index:04d}-{unique_part}"
-    )
+    return {
+        "invoice_id": invoice.id,
+        "invoice_number": invoice.invoice_number,
+        "payer_name": invoice.payer_name,
+        "payer_reference": invoice.payer_reference,
+        "revenue_head": invoice.revenue_head,
+        "invoice_date": (
+            invoice.invoice_date.isoformat()
+            if invoice.invoice_date else None
+        ),
+        "due_date": (
+            invoice.due_date.isoformat()
+            if invoice.due_date else None
+        ),
+        "total_amount": str(invoice.total_amount),
+        "status": invoice.status,
+        "pdf_filename": invoice_filename(invoice),
+        "batch_id": invoice.batch_id,
+        "batch_name": batch.batch_name if batch else None,
+        "download_url": (
+            f"/invoice-management/batches/invoices/{invoice.id}/pdf"
+        ),
+    }
 
 
-# --------------------------------------------------
+# ---------------------------------------------------------------------
 # GENERATE CONSOLIDATED INVOICE BATCH
-# --------------------------------------------------
+# ---------------------------------------------------------------------
 
 @router.post("/generate")
 async def generate_invoice_batch(
@@ -259,40 +250,32 @@ async def generate_invoice_batch(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    batch_name = str(batch_name or "").strip()
+    """
+    Generate one consolidated invoice per payer.
 
-    if not batch_name:
+    Each payer may have multiple revenue-head lines.
+    The generated individual PDFs, merged PDF and ZIP are stored
+    in the dedicated Invoice Management Google Drive folder.
+    """
+
+    if not file.filename:
         raise HTTPException(
             status_code=400,
-            detail="Batch name is required.",
+            detail="Please select an Excel file.",
         )
 
-    if len(batch_name) > 255:
+    extension = Path(file.filename).suffix.lower()
+
+    if extension not in (".xlsx", ".xls"):
         raise HTTPException(
             status_code=400,
-            detail="Batch name must not exceed 255 characters.",
+            detail="Only .xlsx and .xls Excel files are supported.",
         )
-
-    filename = (file.filename or "").lower()
-
-    if not filename.endswith((".xlsx", ".xls")):
-        raise HTTPException(
-            status_code=400,
-            detail="Upload an Excel workbook (.xlsx or .xls).",
-        )
-
-    # ----------------------------------------------
-    # 1. VALIDATE TEMPLATE
-    # ----------------------------------------------
 
     template = get_selected_template(
         db=db,
         template_id=template_id,
     )
-
-    # ----------------------------------------------
-    # 2. READ EXCEL WORKBOOK
-    # ----------------------------------------------
 
     try:
         contents = await file.read()
@@ -303,19 +286,33 @@ async def generate_invoice_batch(
                 detail="The uploaded Excel file is empty.",
             )
 
+        from io import BytesIO
+
         dataframe = pd.read_excel(
             BytesIO(contents)
         )
 
-        if dataframe.empty:
+        parsed = parse_invoice_rows(dataframe)
+
+        if not parsed or not parsed.get("valid"):
             raise HTTPException(
                 status_code=400,
-                detail="The Excel workbook contains no invoice records.",
+                detail={
+                    "message": "Excel validation failed.",
+                    "errors": (
+                        parsed.get("errors", [])
+                        if parsed else []
+                    ),
+                },
             )
 
-        grouped_payers, validation_errors = parse_invoice_rows(
-            dataframe
-        )
+        payers = parsed.get("payers", [])
+
+        if not payers:
+            raise HTTPException(
+                status_code=400,
+                detail="No valid payer records were found in the Excel file.",
+            )
 
     except HTTPException:
         raise
@@ -323,114 +320,82 @@ async def generate_invoice_batch(
     except Exception as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Excel processing failed: {str(exc)}",
+            detail=f"Unable to read or validate the Excel file: {str(exc)}",
         )
-
-    finally:
-        await file.close()
-
-    if validation_errors:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "message": "Excel validation failed. No batch was created.",
-                "errors": validation_errors,
-            },
-        )
-
-    if not grouped_payers:
-        raise HTTPException(
-            status_code=400,
-            detail="No valid payer invoices were found in the workbook.",
-        )
-
-    # ----------------------------------------------
-    # 3. IDENTIFY REVENUE HEADS
-    # ----------------------------------------------
-
-    all_revenue_heads = sorted({
-        line["revenue_head"]
-        for payer in grouped_payers
-        for line in payer["lines"]
-    })
-
-    if not all_revenue_heads:
-        raise HTTPException(
-            status_code=400,
-            detail="No revenue heads were found in the workbook.",
-        )
-
-    batch_revenue_head = (
-        all_revenue_heads[0]
-        if len(all_revenue_heads) == 1
-        else "Multiple"
-    )
-
-    # ----------------------------------------------
-    # 4. CREATE BATCH DATABASE RECORD
-    # ----------------------------------------------
 
     batch = InvoiceBatch(
-        batch_name=batch_name,
-        revenue_head=batch_revenue_head,
-        total_invoices=len(grouped_payers),
+        batch_name=normalize(batch_name) or "Invoice Batch",
+        revenue_head="Multiple",
+        total_invoices=len(payers),
         successful_invoices=0,
         failed_invoices=0,
         status="Processing",
     )
 
-    try:
-        db.add(batch)
-        db.flush()
+    db.add(batch)
+    db.flush()
 
-    except Exception as exc:
-        db.rollback()
+    batch_id = batch.id
 
-        raise HTTPException(
-            status_code=500,
-            detail=f"Unable to create invoice batch: {str(exc)}",
-        )
+    output_directory = (
+        Path("/tmp/invoice_management/batches")
+        / f"batch_{batch_id}"
+    )
 
-    batch_output_dir = OUTPUT_DIR / f"batch_{batch.id}"
-
-    batch_output_dir.mkdir(
+    output_directory.mkdir(
         parents=True,
         exist_ok=True,
     )
 
     generated_pdfs = []
-    invoice_pdf_map = {}
-    invoice_results = []
+    individual_results = []
     failures = []
+    revenue_heads_detected = set()
 
-    # ----------------------------------------------
-    # 5. GENERATE ONE INVOICE PER PAYER
-    # ----------------------------------------------
+    successful_count = 0
+    failed_count = 0
 
-    for index, payer in enumerate(grouped_payers, start=1):
+    for sequence, payer in enumerate(payers, start=1):
 
-        invoice = None
+        invoice_number = make_invoice_number(
+            batch_id,
+            sequence,
+        )
 
         try:
-            invoice_number = make_invoice_number(
-                batch.id,
-                index,
+            invoice_date = (
+                payer.get("invoice_date")
+                or date.today()
             )
+
+            due_date = payer.get("due_date")
 
             payload = build_invoice_payload(
                 payer=payer,
                 invoice_number=invoice_number,
+                invoice_date=invoice_date,
+                due_date=due_date,
             )
 
+            for line in payload["lines"]:
+                revenue_heads_detected.add(
+                    normalize(line.get("revenue_head"))
+                )
+
+            revenue_head_names = [
+                normalize(line.get("revenue_head"))
+                for line in payload["lines"]
+            ]
+
             invoice = InvoiceRecord(
-                batch_id=batch.id,
+                batch_id=batch_id,
                 invoice_number=invoice_number,
-                payer_name=payload["payer_name"],
-                payer_reference=payload["payer_reference"],
-                revenue_head=payload["revenue_head"],
-                description=payload["description"],
-                invoice_date=payload["invoice_date"],
-                due_date=payload["due_date"],
+                payer_name=payer.get("payer_name", ""),
+                payer_reference=payer.get("payer_reference", ""),
+                revenue_head=", ".join(revenue_head_names),
+                description="Consolidated revenue invoice",
+                invoice_date=invoice_date,
+                due_date=due_date,
                 current_amount=payload["current_amount"],
                 arrears_amount=payload["arrears_amount"],
                 total_amount=payload["total_amount"],
@@ -440,10 +405,10 @@ async def generate_invoice_batch(
             db.add(invoice)
             db.flush()
 
-            # Save every revenue-head line for this payer.
             for line in payload["lines"]:
-                invoice.lines.append(
+                db.add(
                     InvoiceLine(
+                        invoice_id=invoice.id,
                         line_number=line["line_number"],
                         revenue_head=line["revenue_head"],
                         description=line["description"],
@@ -453,33 +418,31 @@ async def generate_invoice_batch(
                     )
                 )
 
-            db.flush()
-
-            # Generate the consolidated PDF.
             pdf_path = generate_invoice_pdf(
                 invoice_data=payload,
                 template_file_path=template.file_path,
-                output_directory=batch_output_dir,
+                output_directory=output_directory,
             )
 
             pdf_path = Path(pdf_path)
 
-            if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
-                raise RuntimeError(
-                    "PDF engine did not produce a valid invoice PDF."
+            if not pdf_path.is_file():
+                raise FileNotFoundError(
+                    "The invoice PDF was not created."
                 )
 
             generated_pdfs.append(pdf_path)
 
-            invoice_pdf_map[pdf_path.name] = invoice
-
             invoice.status = "Generated"
 
-            invoice_results.append({
+            successful_count += 1
+
+            individual_results.append({
+                "invoice_id": invoice.id,
                 "invoice_number": invoice_number,
-                "payer_name": payload["payer_name"],
-                "payer_reference": payload["payer_reference"],
-                "revenue_heads": payer.get("revenue_heads", []),
+                "payer_name": payer.get("payer_name", ""),
+                "payer_reference": payer.get("payer_reference", ""),
+                "revenue_heads": revenue_head_names,
                 "revenue_head_lines": len(payload["lines"]),
                 "total_amount": str(payload["total_amount"]),
                 "pdf_file": pdf_path.name,
@@ -487,191 +450,379 @@ async def generate_invoice_batch(
             })
 
         except Exception as exc:
-
-            if invoice is not None:
-                invoice.status = "Failed"
+            failed_count += 1
 
             failures.append({
-                "payer_name": payer.get("payer_name", "Unknown"),
-                "invoice_number": (
-                    invoice.invoice_number if invoice else None
-                ),
+                "payer_name": payer.get("payer_name", ""),
+                "payer_reference": payer.get("payer_reference", ""),
                 "error": str(exc),
             })
 
-    # ----------------------------------------------
-    # 6. UPDATE GENERATION COUNTS
-    # ----------------------------------------------
+            # Keep a failed record for the batch history when the
+            # invoice database record was already created.
+            try:
+                if "invoice" in locals() and invoice.batch_id == batch_id:
+                    invoice.status = "Failed"
+            except Exception:
+                pass
 
-    batch.successful_invoices = len(generated_pdfs)
-    batch.failed_invoices = len(failures)
+    batch.total_invoices = len(payers)
+    batch.successful_invoices = successful_count
+    batch.failed_invoices = failed_count
 
     if not generated_pdfs:
         batch.status = "Failed"
-
-        try:
-            db.commit()
-        except Exception as exc:
-            db.rollback()
-
-            raise HTTPException(
-                status_code=500,
-                detail=f"Unable to save failed batch: {str(exc)}",
-            )
-
-        return {
-            "message": "Invoice batch failed. No PDFs were generated.",
-            "batch_id": batch.id,
-            "batch_name": batch.batch_name,
-            "selected_template_id": template.id,
-            "selected_template_name": template.template_name,
-            "total_invoices": batch.total_invoices,
-            "successful_invoices": 0,
-            "failed_invoices": batch.failed_invoices,
-            "failures": failures,
-            "status": batch.status,
-        }
-
-    # ----------------------------------------------
-    # 7. MERGE PDF, CREATE ZIP AND UPLOAD TO DRIVE
-    # ----------------------------------------------
-
-    try:
-        final_files = finalize_invoice_batch(
-            pdf_paths=generated_pdfs,
-            batch_name=f"batch_{batch.id}_{batch_name}",
-            output_directory=batch_output_dir,
-        )
-
-        # Map uploaded Google Drive files to their invoice records.
-        uploaded_files = {
-            item.get("file_name"): item
-            for item in final_files.get("individual_pdfs", [])
-        }
-
-        for filename, invoice in invoice_pdf_map.items():
-
-            uploaded = uploaded_files.get(filename)
-
-            if uploaded and uploaded.get("drive_path"):
-                invoice.pdf_path = uploaded["drive_path"]
-
-            elif uploaded and uploaded.get("file_id"):
-                invoice.pdf_path = (
-                    f"google-drive:{uploaded['file_id']}"
-                )
-
-            else:
-                invoice.pdf_path = None
-                invoice.status = "Storage Failed"
-
-                batch.successful_invoices -= 1
-                batch.failed_invoices += 1
-
-        batch.merged_pdf_path = final_files.get(
-            "merged_pdf_path"
-        )
-
-        batch.zip_path = final_files.get(
-            "zip_path"
-        )
-
-    except Exception as exc:
-
-        batch.status = "Partial"
-
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
+        db.commit()
 
         raise HTTPException(
-            status_code=500,
+            status_code=400,
             detail={
-                "message": (
-                    "Individual invoices were generated, "
-                    "but batch finalisation or Google Drive "
-                    "storage failed."
-                ),
-                "error": str(exc),
-                "batch_id": batch.id,
-                "generated_invoices": invoice_results,
+                "message": "No invoices could be generated.",
+                "batch_id": batch_id,
                 "failures": failures,
             },
         )
 
-    # ----------------------------------------------
-    # 8. FINAL BATCH STATUS
-    # ----------------------------------------------
-
-    if batch.failed_invoices == 0:
-        batch.status = "Completed"
-
-    elif batch.successful_invoices > 0:
-        batch.status = "Partial"
-
-    else:
-        batch.status = "Failed"
-
     try:
+        final_files = finalize_invoice_batch(
+            pdf_paths=generated_pdfs,
+            batch_name=f"{batch.batch_name}_{batch_id}",
+            output_directory=output_directory,
+        )
+
+        uploaded_by_name = {
+            item["file_name"]: item
+            for item in final_files.get("individual_pdfs", [])
+        }
+
+        for result in individual_results:
+            uploaded = uploaded_by_name.get(
+                result["pdf_file"]
+            )
+
+            if uploaded:
+                invoice_record = (
+                    db.query(InvoiceRecord)
+                    .filter(
+                        InvoiceRecord.invoice_number
+                        == result["invoice_number"]
+                    )
+                    .first()
+                )
+
+                if invoice_record:
+                    invoice_record.pdf_path = uploaded["drive_path"]
+
+        batch.merged_pdf_path = final_files["merged_pdf_path"]
+        batch.zip_path = final_files["zip_path"]
+
+        batch.status = (
+            "Completed"
+            if failed_count == 0
+            else "Partial"
+        )
+
         db.commit()
+
+        return {
+            "message": "Consolidated invoice batch processing completed.",
+            "batch_id": batch_id,
+            "batch_name": batch.batch_name,
+            "selected_template_id": template.id,
+            "selected_template_name": template.template_name,
+            "total_payers": len(payers),
+            "successful_invoices": successful_count,
+            "failed_invoices": failed_count,
+            "revenue_heads_detected": sorted(
+                head for head in revenue_heads_detected if head
+            ),
+            "individual_invoices": individual_results,
+            "failures": failures,
+            "merged_pdf": batch.merged_pdf_path,
+            "zip_file": batch.zip_path,
+            "status": batch.status,
+        }
 
     except Exception as exc:
         db.rollback()
 
         raise HTTPException(
             status_code=500,
-            detail=f"Unable to save completed invoice batch: {str(exc)}",
+            detail=(
+                "Invoice PDFs were generated, but batch finalisation "
+                f"or database saving failed: {str(exc)}"
+            ),
         )
 
+
+# ---------------------------------------------------------------------
+# ORDINARY USER: SEARCH INDIVIDUAL INVOICES
+# ---------------------------------------------------------------------
+
+@router.get("/search")
+def search_invoices(
+    query: str = Query(..., min_length=1, max_length=150),
+    limit: int = Query(50, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """
+    Search invoices by invoice number, payer name or payer reference.
+
+    This endpoint returns matching individual invoices, not batch
+    archives or unrestricted batch records.
+    """
+
+    search_term = normalize(query)
+
+    if not search_term:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter an invoice number, payer name or payer reference.",
+        )
+
+    pattern = f"%{search_term}%"
+
+    invoices = (
+        db.query(InvoiceRecord)
+        .options(joinedload(InvoiceRecord.batch))
+        .filter(
+            (
+                InvoiceRecord.invoice_number.ilike(pattern)
+                | InvoiceRecord.payer_name.ilike(pattern)
+                | InvoiceRecord.payer_reference.ilike(pattern)
+            ),
+            InvoiceRecord.status == "Generated",
+        )
+        .order_by(InvoiceRecord.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+
     return {
-        "message": "Consolidated invoice batch processing completed.",
-        "batch_id": batch.id,
-        "batch_name": batch.batch_name,
-        "selected_template_id": template.id,
-        "selected_template_name": template.template_name,
-        "total_payers": batch.total_invoices,
-        "successful_invoices": batch.successful_invoices,
-        "failed_invoices": batch.failed_invoices,
-        "revenue_heads_detected": all_revenue_heads,
-        "individual_invoices": invoice_results,
-        "failures": failures,
-        "merged_pdf": batch.merged_pdf_path,
-        "zip_file": batch.zip_path,
-        "status": batch.status,
+        "query": search_term,
+        "total_results": len(invoices),
+        "results": [
+            invoice_search_result(invoice)
+            for invoice in invoices
+        ],
     }
 
 
-# --------------------------------------------------
-# LIST ALL BATCHES
-# --------------------------------------------------
+# ---------------------------------------------------------------------
+# ORDINARY USER: DOWNLOAD ONE INDIVIDUAL INVOICE PDF
+# ---------------------------------------------------------------------
 
-@router.get("/")
-def list_invoice_batches(
+@router.get("/invoices/{invoice_id}/pdf")
+def download_individual_invoice(
+    invoice_id: int,
     db: Session = Depends(get_db),
 ):
-    return (
+    """Retrieve and stream one invoice PDF from Google Drive or local storage."""
+
+    invoice = (
+        db.query(InvoiceRecord)
+        .filter(
+            InvoiceRecord.id == invoice_id,
+            InvoiceRecord.status == "Generated",
+        )
+        .first()
+    )
+
+    if not invoice:
+        raise HTTPException(
+            status_code=404,
+            detail="The requested invoice was not found.",
+        )
+
+    if not invoice.pdf_path:
+        raise HTTPException(
+            status_code=404,
+            detail="A PDF file is not available for this invoice.",
+        )
+
+    try:
+        pdf_contents = download_invoice_file(
+            invoice.pdf_path
+        )
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Unable to retrieve the invoice PDF: {str(exc)}",
+        )
+
+    filename = invoice_filename(invoice)
+
+    return Response(
+        content=pdf_contents,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{filename}"'
+            ),
+            "Content-Length": str(len(pdf_contents)),
+        },
+    )
+
+
+# ---------------------------------------------------------------------
+# ADMIN: BATCH-WIDE SEARCH AND FILTERS
+# ---------------------------------------------------------------------
+
+@router.get("/admin-search")
+def admin_search_invoices(
+    batch_id: int = Query(None, ge=1),
+    batch_name: str = Query(None, max_length=255),
+    revenue_period: str = Query(
+        None,
+        description="Invoice period in YYYY-MM format.",
+    ),
+    generation_date: date = Query(
+        None,
+        description="Batch generation date in YYYY-MM-DD format.",
+    ),
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    """
+    Return batch-wide invoice records for the WordPress administrator.
+
+    revenue_period filters InvoiceRecord.invoice_date by YYYY-MM.
+    generation_date filters InvoiceBatch.created_at by calendar date.
+
+    The WordPress gateway must expose this endpoint only after
+    checking current_user_can('manage_options').
+    """
+
+    query = (
+        db.query(InvoiceRecord)
+        .join(
+            InvoiceBatch,
+            InvoiceRecord.batch_id == InvoiceBatch.id,
+        )
+        .options(joinedload(InvoiceRecord.batch))
+    )
+
+    if batch_id is not None:
+        query = query.filter(
+            InvoiceBatch.id == batch_id
+        )
+
+    if batch_name:
+        query = query.filter(
+            InvoiceBatch.batch_name.ilike(
+                f"%{normalize(batch_name)}%"
+            )
+        )
+
+    if revenue_period:
+        if not re.fullmatch(r"\d{4}-\d{2}", revenue_period):
+            raise HTTPException(
+                status_code=400,
+                detail="Revenue period must use YYYY-MM format.",
+            )
+
+        query = query.filter(
+            InvoiceRecord.invoice_date.isnot(None),
+            InvoiceRecord.invoice_date >= date.fromisoformat(
+                f"{revenue_period}-01"
+            ),
+        )
+
+        year, month = map(int, revenue_period.split("-"))
+
+        if month == 12:
+            next_month = date(year + 1, 1, 1)
+        else:
+            next_month = date(year, month + 1, 1)
+
+        query = query.filter(
+            InvoiceRecord.invoice_date < next_month
+        )
+
+    if generation_date:
+        start = datetime.combine(
+            generation_date,
+            datetime.min.time(),
+        )
+
+        end = datetime.combine(
+            date.fromordinal(generation_date.toordinal() + 1),
+            datetime.min.time(),
+        )
+
+        query = query.filter(
+            InvoiceBatch.created_at >= start,
+            InvoiceBatch.created_at < end,
+        )
+
+    invoices = (
+        query
+        .order_by(InvoiceBatch.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "total_results": len(invoices),
+        "filters": {
+            "batch_id": batch_id,
+            "batch_name": batch_name,
+            "revenue_period": revenue_period,
+            "generation_date": (
+                generation_date.isoformat()
+                if generation_date else None
+            ),
+        },
+        "results": [
+            invoice_search_result(invoice)
+            for invoice in invoices
+        ],
+    }
+
+
+# ---------------------------------------------------------------------
+# EXISTING BATCH HISTORY ENDPOINTS
+# ---------------------------------------------------------------------
+
+@router.get("/")
+def get_invoice_batches(
+    db: Session = Depends(get_db),
+):
+    """List invoice batches."""
+
+    batches = (
         db.query(InvoiceBatch)
         .order_by(InvoiceBatch.created_at.desc())
         .all()
     )
 
+    return [
+        {
+            "id": batch.id,
+            "batch_name": batch.batch_name,
+            "revenue_head": batch.revenue_head,
+            "total_invoices": batch.total_invoices,
+            "successful_invoices": batch.successful_invoices,
+            "failed_invoices": batch.failed_invoices,
+            "merged_pdf_path": batch.merged_pdf_path,
+            "zip_path": batch.zip_path,
+            "status": batch.status,
+            "created_at": batch.created_at,
+        }
+        for batch in batches
+    ]
 
-# --------------------------------------------------
-# GET ONE BATCH WITH ITS INVOICES AND LINES
-# --------------------------------------------------
 
 @router.get("/{batch_id}")
 def get_invoice_batch(
     batch_id: int,
     db: Session = Depends(get_db),
 ):
+    """Retrieve one batch and its summary."""
+
     batch = (
         db.query(InvoiceBatch)
-        .options(
-            selectinload(InvoiceBatch.invoices)
-            .selectinload(InvoiceRecord.lines)
-        )
         .filter(InvoiceBatch.id == batch_id)
         .first()
     )
@@ -682,24 +833,29 @@ def get_invoice_batch(
             detail="Invoice batch not found.",
         )
 
-    return batch
+    return {
+        "id": batch.id,
+        "batch_name": batch.batch_name,
+        "revenue_head": batch.revenue_head,
+        "total_invoices": batch.total_invoices,
+        "successful_invoices": batch.successful_invoices,
+        "failed_invoices": batch.failed_invoices,
+        "merged_pdf_path": batch.merged_pdf_path,
+        "zip_path": batch.zip_path,
+        "status": batch.status,
+        "created_at": batch.created_at,
+    }
 
-
-# --------------------------------------------------
-# LIST INVOICES IN A BATCH
-# --------------------------------------------------
 
 @router.get("/{batch_id}/invoices")
-def list_batch_invoices(
+def get_batch_invoices(
     batch_id: int,
     db: Session = Depends(get_db),
 ):
+    """Retrieve all invoice records belonging to one batch."""
+
     batch = (
         db.query(InvoiceBatch)
-        .options(
-            selectinload(InvoiceBatch.invoices)
-            .selectinload(InvoiceRecord.lines)
-        )
         .filter(InvoiceBatch.id == batch_id)
         .first()
     )
@@ -710,4 +866,21 @@ def list_batch_invoices(
             detail="Invoice batch not found.",
         )
 
-    return batch.invoices
+    invoices = (
+        db.query(InvoiceRecord)
+        .filter(
+            InvoiceRecord.batch_id == batch_id
+        )
+        .order_by(InvoiceRecord.id.asc())
+        .all()
+    )
+
+    return {
+        "batch_id": batch.id,
+        "batch_name": batch.batch_name,
+        "total_invoices": len(invoices),
+        "invoices": [
+            invoice_search_result(invoice)
+            for invoice in invoices
+        ],
+    }
