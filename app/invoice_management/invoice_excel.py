@@ -175,6 +175,87 @@ def map_excel_columns(dataframe):
 
 
 # --------------------------------------------------
+# SUMMARY ROW DETECTION
+# --------------------------------------------------
+
+def is_summary_label(value):
+    label = normalize_text(value).casefold()
+
+    return bool(
+        re.fullmatch(
+            r"(grand\s+)?(sub)?total",
+            label
+        )
+    )
+
+
+def is_matching_payer_summary(
+    row,
+    mapped,
+    grouped,
+    payer_name,
+):
+    """
+    Detect a summary row for a payer when its amounts
+    exactly equal the accumulated payer totals.
+
+    This prevents the Excel total row from being treated
+    as an additional revenue-head line.
+    """
+
+    if not payer_name:
+        return False
+
+    payer_reference = (
+        normalize_text(row.get(mapped["payer_reference"]))
+        if "payer_reference" in mapped
+        else ""
+    )
+
+    if payer_reference:
+        payer_key = (
+            "reference",
+            normalize_reference(payer_reference)
+        )
+    else:
+        payer_key = (
+            "name",
+            normalize_name(payer_name)
+        )
+
+    payer = grouped.get(payer_key)
+
+    if not payer:
+        return False
+
+    try:
+        current_amount = parse_decimal(
+            row.get(mapped["current_amount"])
+        )
+
+        arrears_amount = (
+            parse_decimal(row.get(mapped["arrears_amount"]))
+            if "arrears_amount" in mapped
+            else Decimal("0.00")
+        )
+
+        total_amount = (
+            parse_decimal(row.get(mapped["total_amount"]))
+            if "total_amount" in mapped
+            else current_amount + arrears_amount
+        )
+
+    except ValueError:
+        return False
+
+    return (
+        current_amount == payer["current_amount"]
+        and arrears_amount == payer["arrears_amount"]
+        and total_amount == payer["total_amount"]
+    )
+
+
+# --------------------------------------------------
 # GROUP EXCEL ROWS BY PAYER
 # --------------------------------------------------
 
@@ -184,6 +265,8 @@ def parse_invoice_rows(worksheet):
 
     Every payer receives one invoice containing multiple
     revenue-head lines.
+
+    Summary rows are excluded from invoice line processing.
 
     Returns:
         grouped_payers: list of consolidated payer records
@@ -211,8 +294,37 @@ def parse_invoice_rows(worksheet):
             row.get(mapped["revenue_head"])
         )
 
+        description = (
+            normalize_text(row.get(mapped["description"]))
+            if "description" in mapped
+            else ""
+        )
+
+        # Ignore completely empty rows.
         if not payer_name and not revenue_head:
             continue
+
+        # Ignore explicitly labelled total rows.
+        if any(
+            is_summary_label(value)
+            for value in (
+                payer_name,
+                revenue_head,
+                description,
+            )
+        ):
+            continue
+
+        # Ignore a summary row whose amounts exactly
+        # match the accumulated totals for that payer.
+        if not revenue_head and payer_name:
+            if is_matching_payer_summary(
+                row,
+                mapped,
+                grouped,
+                payer_name,
+            ):
+                continue
 
         if not payer_name:
             errors.append(
@@ -230,12 +342,6 @@ def parse_invoice_rows(worksheet):
             payer_reference = (
                 normalize_text(row.get(mapped["payer_reference"]))
                 if "payer_reference" in mapped
-                else ""
-            )
-
-            description = (
-                normalize_text(row.get(mapped["description"]))
-                if "description" in mapped
                 else ""
             )
 
@@ -292,9 +398,15 @@ def parse_invoice_rows(worksheet):
         # Use payer reference where supplied.
         # Otherwise use payer name.
         if payer_reference:
-            payer_key = ("reference", normalize_reference(payer_reference))
+            payer_key = (
+                "reference",
+                normalize_reference(payer_reference)
+            )
         else:
-            payer_key = ("name", normalize_name(payer_name))
+            payer_key = (
+                "name",
+                normalize_name(payer_name)
+            )
 
         if payer_key not in grouped:
             grouped[payer_key] = {
