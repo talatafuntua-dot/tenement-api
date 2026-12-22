@@ -24,7 +24,7 @@ class InvoiceTemplate(Base):
     revenue_head = Column(String(150), nullable=False, index=True)
     template_name = Column(String(255), nullable=False)
     file_path = Column(String(500), nullable=False)
-    is_active = Column(Boolean, default=True)
+    is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -34,17 +34,17 @@ class InvoiceBatch(Base):
     id = Column(Integer, primary_key=True, index=True)
     batch_name = Column(String(255), nullable=False)
 
-    # One revenue head, or "Multiple" for a mixed batch.
+    # A batch may contain several revenue heads.
     revenue_head = Column(String(150), nullable=False, index=True)
 
-    # These counts now represent payer invoices, not Excel rows.
-    total_invoices = Column(Integer, default=0)
-    successful_invoices = Column(Integer, default=0)
-    failed_invoices = Column(Integer, default=0)
+    total_invoices = Column(Integer, default=0, nullable=False)
+    successful_invoices = Column(Integer, default=0, nullable=False)
+    failed_invoices = Column(Integer, default=0, nullable=False)
 
     merged_pdf_path = Column(String(500), nullable=True)
     zip_path = Column(String(500), nullable=True)
-    status = Column(String(50), default="Pending")
+
+    status = Column(String(50), default="Pending", nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     invoices = relationship(
@@ -56,15 +56,15 @@ class InvoiceBatch(Base):
 
 class InvoiceRecord(Base):
     """
-    One consolidated invoice for one payer.
+    One consolidated invoice issued to one payer.
 
-    A payer may have multiple revenue-head entries,
-    stored separately in InvoiceLine.
+    Multiple revenue-head entries are stored in InvoiceLine.
     """
 
     __tablename__ = "invoice_records"
 
     id = Column(Integer, primary_key=True, index=True)
+
     batch_id = Column(
         Integer,
         ForeignKey("invoice_batches.id"),
@@ -72,19 +72,24 @@ class InvoiceRecord(Base):
         index=True,
     )
 
-    invoice_number = Column(String(100), unique=True, index=True)
+    invoice_number = Column(
+        String(100),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
 
     payer_name = Column(String(255), nullable=False)
-    payer_reference = Column(String(150), nullable=True, index=True)
+    payer_reference = Column(String(150), nullable=True)
 
-    # "Multiple" when this invoice covers several revenue heads.
+    # Single revenue head or "Multiple" for consolidated invoices.
     revenue_head = Column(String(150), nullable=False, index=True)
 
+    # Consolidated invoice totals.
     description = Column(Text, nullable=True)
     invoice_date = Column(Date, default=date.today)
     due_date = Column(Date, nullable=True)
 
-    # These amounts are consolidated totals across all invoice lines.
     current_amount = Column(Numeric(15, 2), default=0)
     arrears_amount = Column(Numeric(15, 2), default=0)
     total_amount = Column(Numeric(15, 2), default=0)
@@ -102,7 +107,7 @@ class InvoiceRecord(Base):
         "InvoiceLine",
         back_populates="invoice",
         cascade="all, delete-orphan",
-        order_by="InvoiceLine.id",
+        order_by="InvoiceLine.line_number",
     )
 
 
@@ -122,14 +127,14 @@ class InvoiceLine(Base):
         index=True,
     )
 
+    line_number = Column(Integer, nullable=False)
+
     revenue_head = Column(String(150), nullable=False, index=True)
     description = Column(Text, nullable=True)
 
     current_amount = Column(Numeric(15, 2), default=0)
     arrears_amount = Column(Numeric(15, 2), default=0)
     total_amount = Column(Numeric(15, 2), default=0)
-
-    created_at = Column(DateTime, default=datetime.utcnow)
 
     invoice = relationship(
         "InvoiceRecord",
