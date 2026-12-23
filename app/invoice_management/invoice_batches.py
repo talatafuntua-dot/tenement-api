@@ -292,21 +292,16 @@ async def generate_invoice_batch(
             BytesIO(contents)
         )
 
-        parsed = parse_invoice_rows(dataframe)
+        payers, parse_errors = parse_invoice_rows(dataframe)
 
-        if not parsed or not parsed.get("valid"):
+        if parse_errors:
             raise HTTPException(
                 status_code=400,
                 detail={
-                    "message": "Excel validation failed.",
-                    "errors": (
-                        parsed.get("errors", [])
-                        if parsed else []
-                    ),
+                    "message": "Excel validation failed. No batch was created.",
+                    "errors": parse_errors,
                 },
             )
-
-        payers = parsed.get("payers", [])
 
         if not payers:
             raise HTTPException(
