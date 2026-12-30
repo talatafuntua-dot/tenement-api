@@ -9,6 +9,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     Numeric,
+    Float,
     ForeignKey,
     Boolean,
 )
@@ -26,6 +27,14 @@ class InvoiceTemplate(Base):
     file_path = Column(String(500), nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+        # Batch processing timings
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
+    total_duration_seconds = Column(Float, nullable=True)
+    template_retrieval_seconds = Column(Float, nullable=True)
+    pdf_generation_seconds = Column(Float, nullable=True)
+    finalization_seconds = Column(Float, nullable=True)
 
 
 class InvoiceBatch(Base):
