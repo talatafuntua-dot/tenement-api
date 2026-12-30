@@ -408,8 +408,6 @@ def process_invoice_batch_background(
 
         for sequence, payer in enumerate(payers, start=1):
 
-            invoice_record = None
-
             invoice_number = make_invoice_number(
                 batch_id,
                 sequence,
@@ -492,6 +490,9 @@ def process_invoice_batch_background(
                 generated_pdfs.append(pdf_path)
                 successful_count += 1
 
+                # Commit this successful invoice and its lines.
+                db.commit()
+
             except Exception as exc:
 
                 failure = {
@@ -501,24 +502,45 @@ def process_invoice_batch_background(
                     "error": str(exc),
                 }
 
-                failed_invoice_id = (
-                    invoice_record.id
-                    if invoice_record is not None
-                    else None
-                )
-
+                # Roll back the failed invoice transaction.
+                # This also removes any uncommitted invoice lines.
                 db.rollback()
 
-                if failed_invoice_id is not None:
-                    failed_record = db.query(InvoiceRecord).filter(
-                        InvoiceRecord.id == failed_invoice_id
-                    ).first()
+                # Recreate a failed invoice record after rollback.
+                try:
+                    failed_revenue_heads = [
+                        normalize(line.get("revenue_head"))
+                        for line in payer.get("lines", [])
+                        if normalize(line.get("revenue_head"))
+                    ]
 
-                    if failed_record:
-                        failed_record.status = "Failed"
-                        db.commit()
+                    failed_invoice = InvoiceRecord(
+                        batch_id=batch_id,
+                        invoice_number=invoice_number,
+                        payer_name=payer.get("payer_name", ""),
+                        payer_reference=payer.get("payer_reference", ""),
+                        revenue_head=", ".join(failed_revenue_heads),
+                        description="Consolidated revenue invoice",
+                        invoice_date=payer.get("invoice_date") or date.today(),
+                        due_date=payer.get("due_date"),
+                        current_amount=Decimal("0.00"),
+                        arrears_amount=Decimal("0.00"),
+                        total_amount=Decimal("0.00"),
+                        status="Failed",
+                    )
 
-                _append_batch_failure(batch_id, failure)
+                    db.add(failed_invoice)
+                    db.commit()
+
+                except Exception as record_error:
+                    db.rollback()
+                    failure["record_save_error"] = str(record_error)
+
+                # Preserve failure details in the batch manifest.
+                try:
+                    _append_batch_failure(batch_id, failure)
+                except Exception:
+                    pass
 
                 failed_count += 1
 
@@ -1120,26 +1142,29 @@ def admin_search_invoices(
                 detail="Revenue period must use YYYY-MM format.",
             )
 
-        query = query.filter(
-            InvoiceRecord.invoice_date.isnot(None),
-            InvoiceRecord.invoice_date >= date.fromisoformat(
-                f"{revenue_period}-01"
-            ),
-        )
-
         year, month = map(
             int,
             revenue_period.split("-"),
         )
 
-        if month == 12:
-            next_month = date(year + 1, 1, 1)
+        try:
+            period_start = date(year, month, 1)
 
-        else:
-            next_month = date(year, month + 1, 1)
+            if month == 12:
+                next_month = date(year + 1, 1, 1)
+            else:
+                next_month = date(year, month + 1, 1)
+
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="Revenue period contains an invalid month.",
+            )
 
         query = query.filter(
-            InvoiceRecord.invoice_date < next_month
+            InvoiceRecord.invoice_date.isnot(None),
+            InvoiceRecord.invoice_date >= period_start,
+            InvoiceRecord.invoice_date < next_month,
         )
 
     if generation_date:
