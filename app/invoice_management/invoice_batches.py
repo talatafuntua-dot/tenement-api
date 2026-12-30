@@ -22,6 +22,7 @@ import time
 from decimal import Decimal
 from datetime import date, datetime
 from pathlib import Path
+from io import BytesIO
 
 import pandas as pd
 
@@ -88,7 +89,6 @@ def download_invoice_file(file_path):
     service, _ = get_invoice_drive_client()
 
     from googleapiclient.http import MediaIoBaseDownload
-    from io import BytesIO
 
     buffer = BytesIO()
 
@@ -152,7 +152,12 @@ def invoice_filename(invoice):
 
 
 def get_selected_template(db, template_id):
-    """Retrieve and verify the selected active Word template."""
+    """
+    Retrieve and validate the selected active Word template.
+
+    Download the template once. Its local path is passed to the
+    background task to avoid downloading it a second time.
+    """
 
     template = (
         db.query(InvoiceTemplate)
@@ -187,7 +192,9 @@ def get_selected_template(db, template_id):
         )
 
     try:
-        download_invoice_template(template.file_path)
+        local_template_path = download_invoice_template(
+            template.file_path
+        )
 
     except Exception as exc:
         raise HTTPException(
@@ -198,7 +205,7 @@ def get_selected_template(db, template_id):
             ),
         )
 
-    return template
+    return template, local_template_path
 
 
 def build_invoice_payload(
@@ -287,7 +294,7 @@ def invoice_search_result(invoice):
 
 
 # ---------------------------------------------------------------------
-# GENERATE CONSOLIDATED INVOICE BATCH
+# BATCH MANIFEST HELPERS
 # ---------------------------------------------------------------------
 
 def _batch_output_directory(batch_id):
@@ -341,22 +348,26 @@ def _append_batch_failure(batch_id, failure):
     )
 
 
+# ---------------------------------------------------------------------
+# BACKGROUND BATCH PROCESSING
+# ---------------------------------------------------------------------
+
 def process_invoice_batch_background(
     batch_id,
     payers,
-    template_file_path,
+    local_template_path,
     output_format,
 ):
     """
     Generate invoices outside the upload request.
 
     Records:
-    - Total processing duration
-    - Template retrieval duration
+    - Total background processing duration
     - Combined PDF generation duration
     - Finalization duration
 
-    Progress and timing are committed to the database.
+    The Word template has already been downloaded and validated
+    by the upload endpoint.
     """
 
     db = SessionLocal()
@@ -370,7 +381,6 @@ def process_invoice_batch_background(
 
     batch_start = time.perf_counter()
 
-    template_seconds = 0.0
     pdf_seconds = 0.0
     finalization_seconds = 0.0
 
@@ -386,31 +396,11 @@ def process_invoice_batch_background(
         batch.completed_at = None
 
         batch.total_duration_seconds = None
-        batch.template_retrieval_seconds = 0.0
         batch.pdf_generation_seconds = 0.0
         batch.finalization_seconds = 0.0
 
         batch.status = "Processing"
         db.commit()
-
-        # -------------------------------------------------------------
-        # TEMPLATE RETRIEVAL TIMER
-        # -------------------------------------------------------------
-
-        stage_start = time.perf_counter()
-
-        try:
-            local_template_path = download_invoice_template(
-                template_file_path
-            )
-
-        finally:
-            template_seconds += (
-                time.perf_counter() - stage_start
-            )
-
-            batch.template_retrieval_seconds = template_seconds
-            db.commit()
 
         # -------------------------------------------------------------
         # INDIVIDUAL INVOICE GENERATION
@@ -419,6 +409,7 @@ def process_invoice_batch_background(
         for sequence, payer in enumerate(payers, start=1):
 
             invoice_record = None
+
             invoice_number = make_invoice_number(
                 batch_id,
                 sequence,
@@ -474,7 +465,7 @@ def process_invoice_batch_background(
                         )
                     )
 
-                # Measure PDF generation even if generation fails.
+                # Measure PDF generation, including failed attempts.
                 stage_start = time.perf_counter()
 
                 try:
@@ -525,13 +516,14 @@ def process_invoice_batch_background(
 
                     if failed_record:
                         failed_record.status = "Failed"
+                        db.commit()
 
                 _append_batch_failure(batch_id, failure)
 
                 failed_count += 1
 
             # ---------------------------------------------------------
-            # SAVE PROGRESS AND TIMING AFTER EACH PAYER
+            # SAVE PROGRESS AND PDF TIMING AFTER EACH PAYER
             # ---------------------------------------------------------
 
             batch = db.query(InvoiceBatch).filter(
@@ -548,7 +540,6 @@ def process_invoice_batch_background(
             batch.failed_invoices = failed_count
 
             batch.pdf_generation_seconds = pdf_seconds
-
             batch.status = "Processing"
 
             db.commit()
@@ -566,6 +557,7 @@ def process_invoice_batch_background(
 
         if not generated_pdfs:
             batch.status = "Failed"
+            batch.pdf_generation_seconds = pdf_seconds
             db.commit()
             return
 
@@ -574,7 +566,7 @@ def process_invoice_batch_background(
 
         db.commit()
 
-        # Measure merging, ZIP creation and Google Drive storage together.
+        # Measure PDF merging, ZIP creation and Google Drive storage.
         stage_start = time.perf_counter()
 
         try:
@@ -635,7 +627,15 @@ def process_invoice_batch_background(
         ).first()
 
         if batch:
-            batch.status = "Finalization Failed"
+            batch.status = (
+                "Finalization Failed"
+                if successful_count > 0
+                else "Failed"
+            )
+
+            batch.pdf_generation_seconds = pdf_seconds
+            batch.finalization_seconds = finalization_seconds
+
             db.commit()
 
     finally:
@@ -656,7 +656,6 @@ def process_invoice_batch_background(
                 batch.completed_at = datetime.utcnow()
 
                 batch.total_duration_seconds = total_seconds
-                batch.template_retrieval_seconds = template_seconds
                 batch.pdf_generation_seconds = pdf_seconds
                 batch.finalization_seconds = finalization_seconds
 
@@ -667,6 +666,10 @@ def process_invoice_batch_background(
 
         db.close()
 
+
+# ---------------------------------------------------------------------
+# GENERATE CONSOLIDATED INVOICE BATCH
+# ---------------------------------------------------------------------
 
 @router.post("/generate")
 async def generate_invoice_batch(
@@ -717,7 +720,8 @@ async def generate_invoice_batch(
 
     selected_format = format_aliases[selected_format]
 
-    template = get_selected_template(
+    # Retrieve and download the selected template only once.
+    template, local_template_path = get_selected_template(
         db=db,
         template_id=template_id,
     )
@@ -730,8 +734,6 @@ async def generate_invoice_batch(
                 status_code=400,
                 detail="The uploaded Excel file is empty.",
             )
-
-        from io import BytesIO
 
         dataframe = pd.read_excel(
             BytesIO(contents)
@@ -788,14 +790,11 @@ async def generate_invoice_batch(
         selected_format,
     )
 
-    # Capture simple values, not request-scoped SQLAlchemy objects.
-    template_file_path = template.file_path
-
     background_tasks.add_task(
         process_invoice_batch_background,
         batch_id,
         payers,
-        template_file_path,
+        local_template_path,
         selected_format,
     )
 
@@ -818,6 +817,10 @@ async def generate_invoice_batch(
         ),
     }
 
+
+# ---------------------------------------------------------------------
+# BATCH PROGRESS AND TIMING
+# ---------------------------------------------------------------------
 
 @router.get("/{batch_id}/progress")
 def get_invoice_batch_progress(
@@ -845,11 +848,6 @@ def get_invoice_batch_progress(
     percent = (
         round((processed / total) * 100, 1)
         if total else 0
-    )
-
-    is_processing = batch.status in (
-        "Processing",
-        "Finalizing",
     )
 
     current_record = (
@@ -884,7 +882,7 @@ def get_invoice_batch_progress(
     manifest_data = _read_batch_manifest(batch_id)
     failures = manifest_data.get("failures", [])
 
-    # Calculate live elapsed time while the batch is running.
+    # Calculate live elapsed time while processing.
     if batch.completed_at:
         elapsed_seconds = batch.total_duration_seconds
 
@@ -942,9 +940,6 @@ def get_invoice_batch_progress(
             ),
             "total_duration_seconds": (
                 batch.total_duration_seconds
-            ),
-            "template_retrieval_seconds": (
-                batch.template_retrieval_seconds
             ),
             "pdf_generation_seconds": (
                 batch.pdf_generation_seconds
