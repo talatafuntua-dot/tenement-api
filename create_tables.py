@@ -13,6 +13,7 @@ from app.revenue_platform.models import (
 
 import app.invoice_management.models
 
+
 print("Creating missing database tables...")
 
 Base.metadata.create_all(bind=engine)
@@ -23,7 +24,6 @@ timing_columns = {
     "started_at": "TIMESTAMP NULL",
     "completed_at": "TIMESTAMP NULL",
     "total_duration_seconds": "FLOAT NULL",
-    "template_retrieval_seconds": "FLOAT NULL",
     "pdf_generation_seconds": "FLOAT NULL",
     "finalization_seconds": "FLOAT NULL",
 }
