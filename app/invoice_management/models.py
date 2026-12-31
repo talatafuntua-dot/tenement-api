@@ -11,9 +11,7 @@ from sqlalchemy import (
     Numeric,
     ForeignKey,
     Boolean,
-    Float,
 )
-
 from sqlalchemy.orm import relationship
 
 from app.database import Base
@@ -35,6 +33,8 @@ class InvoiceBatch(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     batch_name = Column(String(255), nullable=False)
+
+    # A batch may contain several revenue heads.
     revenue_head = Column(String(150), nullable=False, index=True)
 
     total_invoices = Column(Integer, default=0, nullable=False)
@@ -47,13 +47,6 @@ class InvoiceBatch(Base):
     status = Column(String(50), default="Pending", nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
-    # Batch timing fields
-    started_at = Column(DateTime, nullable=True)
-    completed_at = Column(DateTime, nullable=True)
-    total_duration_seconds = Column(Float, nullable=True)
-    pdf_generation_seconds = Column(Float, nullable=True)
-    finalization_seconds = Column(Float, nullable=True)
-
     invoices = relationship(
         "InvoiceRecord",
         back_populates="batch",
@@ -62,9 +55,16 @@ class InvoiceBatch(Base):
 
 
 class InvoiceRecord(Base):
+    """
+    One consolidated invoice issued to one payer.
+
+    Multiple revenue-head entries are stored in InvoiceLine.
+    """
+
     __tablename__ = "invoice_records"
 
     id = Column(Integer, primary_key=True, index=True)
+
     batch_id = Column(
         Integer,
         ForeignKey("invoice_batches.id"),
@@ -81,9 +81,12 @@ class InvoiceRecord(Base):
 
     payer_name = Column(String(255), nullable=False)
     payer_reference = Column(String(150), nullable=True)
-    revenue_head = Column(String(150), nullable=False, index=True)
-    description = Column(Text, nullable=True)
 
+    # Single revenue head or "Multiple" for consolidated invoices.
+    revenue_head = Column(String(150), nullable=False, index=True)
+
+    # Consolidated invoice totals.
+    description = Column(Text, nullable=True)
     invoice_date = Column(Date, default=date.today)
     due_date = Column(Date, nullable=True)
 
@@ -109,6 +112,10 @@ class InvoiceRecord(Base):
 
 
 class InvoiceLine(Base):
+    """
+    One revenue-head charge within a consolidated payer invoice.
+    """
+
     __tablename__ = "invoice_lines"
 
     id = Column(Integer, primary_key=True, index=True)
@@ -121,6 +128,7 @@ class InvoiceLine(Base):
     )
 
     line_number = Column(Integer, nullable=False)
+
     revenue_head = Column(String(150), nullable=False, index=True)
     description = Column(Text, nullable=True)
 
